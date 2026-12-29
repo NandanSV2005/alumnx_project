@@ -1,5 +1,6 @@
 import cors from 'cors';
 import express, { type Request, type Response } from 'express';
+import { answerFromKnowledgeBase, ChatServiceError } from './gemini.js';
 
 const app = express();
 
@@ -10,7 +11,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
-app.post('/api/chat', (req: Request, res: Response) => {
+app.post('/api/chat', async (req: Request, res: Response) => {
   const rawMessage = req.body?.message;
 
   if (typeof rawMessage !== 'string' || rawMessage.trim().length === 0) {
@@ -19,7 +20,21 @@ app.post('/api/chat', (req: Request, res: Response) => {
   }
 
   const message = rawMessage.trim();
-  res.json({ reply: `You said: ${message}` });
+  const history = req.body?.history;
+
+  try {
+    const result = await answerFromKnowledgeBase(message, history);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof ChatServiceError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+
+    res.status(500).json({
+      error: 'An unexpected error occurred while processing your message.',
+    });
+  }
 });
 
 export default app;

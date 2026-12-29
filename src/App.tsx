@@ -1,9 +1,20 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { AlertCircle, Bot, FileText, Paperclip, SendHorizontal, X } from 'lucide-react';
-import type { ChatMessage } from './types/chat';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  AlertCircle,
+  BookOpen,
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  FileText,
+  Paperclip,
+  SendHorizontal,
+  X,
+} from 'lucide-react';
+import type { ChatMessage, SourceCitation, TokenUsage } from './types/chat';
 
 const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'] as const;
+const MAX_HISTORY_TO_SEND = 8;
 
 function formatTime(date: Date): string {
   return date.toLocaleTimeString([], {
@@ -16,6 +27,12 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatCost(usd: number): string {
+  if (usd === 0) return '$0.0000';
+  if (usd < 0.0001) return `$${usd.toFixed(6)}`;
+  return `$${usd.toFixed(4)}`;
 }
 
 function getAllowedExtension(fileName: string): '.pdf' | '.docx' | null {
@@ -35,11 +52,20 @@ function createId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+interface ChatApiResponse {
+  answer?: string;
+  found?: boolean;
+  sources?: SourceCitation[];
+  usage?: TokenUsage;
+  error?: string;
+}
+
 export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [isTyping, setIsTyping] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [openSources, setOpenSources] = useState<Record<string, boolean>>({});
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -49,6 +75,40 @@ export default function App() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isTyping]);
 
+  const conversationTotals = useMemo(() => {
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let thinkingTokens = 0;
+    let estimatedCostUsd = 0;
+    let count = 0;
+
+    for (const msg of messages) {
+      if (msg.usage) {
+        inputTokens += msg.usage.inputTokens;
+        outputTokens += msg.usage.outputTokens;
+        thinkingTokens += msg.usage.thinkingTokens;
+        estimatedCostUsd += msg.usage.estimatedCostUsd;
+        count += 1;
+      }
+    }
+
+    return {
+      count,
+      inputTokens,
+      outputTokens,
+      thinkingTokens,
+      totalTokens: inputTokens + outputTokens + thinkingTokens,
+      estimatedCostUsd,
+    };
+  }, [messages]);
+
+  function toggleSources(messageId: string) {
+    setOpenSources((prev) => ({
+      ...prev,
+      [messageId]: !prev[messageId],
+    }));
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = input.trim();
@@ -56,6 +116,14 @@ export default function App() {
 
     setError(null);
     setInput('');
+
+    const history = messages
+      .filter((msg) => typeof msg.text === 'string' && msg.text.trim().length > 0)
+      .slice(-MAX_HISTORY_TO_SEND)
+      .map((msg) => ({
+        role: msg.sender === 'user' ? 'user' : 'assistant',
+        text: msg.text!,
+      }));
 
     const userMessage: ChatMessage = {
       id: createId(),
@@ -73,14 +141,12 @@ export default function App() {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ message: trimmed }),
+        body: JSON.stringify({ message: trimmed, history }),
       });
 
-      const data = (await response.json().catch(() => null)) as
-        | { reply?: string; error?: string }
-        | null;
+      const data = (await response.json().catch(() => null)) as ChatApiResponse | null;
 
-      if (!response.ok || !data || typeof data.reply !== 'string') {
+      if (!response.ok || !data || typeof data.answer !== 'string') {
         const errorMessage =
           data?.error || `Request failed with status ${response.status}.`;
         throw new Error(errorMessage);
@@ -89,7 +155,10 @@ export default function App() {
       const botMessage: ChatMessage = {
         id: createId(),
         sender: 'bot',
-        text: data.reply,
+        text: data.answer,
+        found: data.found,
+        sources: Array.isArray(data.sources) ? data.sources : [],
+        usage: data.usage,
         timestamp: formatTime(new Date()),
       };
 
@@ -113,7 +182,6 @@ export default function App() {
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
-    // Reset so selecting the same file again triggers onChange
     event.target.value = '';
 
     if (!file) return;
@@ -165,6 +233,21 @@ export default function App() {
           </div>
         </header>
 
+        {/* Conversation token & cost total bar */}
+        {conversationTotals.count > 0 && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-black/10 bg-[#E7F3EE] px-4 py-1.5 text-[11px] text-[#3B4A54]">
+            <span className="font-medium text-[#006D59]">Conversation total</span>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums">
+              <span>In: {conversationTotals.inputTokens.toLocaleString()}</span>
+              <span>Out: {conversationTotals.outputTokens.toLocaleString()}</span>
+              <span>Think: {conversationTotals.thinkingTokens.toLocaleString()}</span>
+              <span className="font-semibold text-[#111B21]">
+                Est. cost: {formatCost(conversationTotals.estimatedCostUsd)}
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Chat messages area */}
         <main
           className="chat-wallpaper flex-1 overflow-y-auto px-3 py-4 sm:px-6"
@@ -173,21 +256,25 @@ export default function App() {
           {messages.length === 0 && !isTyping ? (
             <div className="flex h-full items-center justify-center">
               <div className="max-w-sm rounded-lg bg-[#FFF8C5]/90 px-4 py-2.5 text-center text-xs text-[#54656F] shadow-xs sm:text-sm">
-                Send a message or attach a <span className="font-medium">.pdf</span> or{' '}
-                <span className="font-medium">.docx</span> file (up to 4 MB) to begin.
+                Ask about Alumnx AI Labs programs, curriculum, fees, projects, or attach a{' '}
+                <span className="font-medium">.pdf</span> /{' '}
+                <span className="font-medium">.docx</span> file (up to 4 MB).
               </div>
             </div>
           ) : (
-            <div className="mx-auto flex max-w-3xl flex-col gap-2">
+            <div className="mx-auto flex max-w-3xl flex-col gap-2.5">
               {messages.map((msg) => {
                 const isUser = msg.sender === 'user';
+                const hasSources = !isUser && Array.isArray(msg.sources) && msg.sources.length > 0;
+                const isSourcesOpen = Boolean(openSources[msg.id]);
+
                 return (
                   <div
                     key={msg.id}
-                    className={`flex w-full ${isUser ? 'justify-end' : 'justify-start'}`}
+                    className={`flex w-full flex-col ${isUser ? 'items-end' : 'items-start'}`}
                   >
                     <div
-                      className={`relative max-w-[85%] rounded-lg px-3 py-2 text-[#111B21] shadow-xs sm:max-w-[72%] ${
+                      className={`relative max-w-[85%] rounded-lg px-3 py-2 text-[#111B21] shadow-xs sm:max-w-[75%] ${
                         isUser
                           ? 'rounded-tr-none bg-[#D9FDD3]'
                           : 'rounded-tl-none bg-white'
@@ -216,10 +303,62 @@ export default function App() {
                         </p>
                       )}
 
-                      <div className="mt-1 text-right text-[11px] leading-none text-[#667781] select-none">
-                        {msg.timestamp}
+                      <div className="mt-1 flex items-center justify-between gap-3">
+                        {hasSources ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleSources(msg.id)}
+                            aria-expanded={isSourcesOpen}
+                            className="inline-flex items-center gap-1 rounded bg-[#E7F3EE] px-2 py-0.5 text-[11px] font-medium text-[#006D59] transition-colors hover:bg-[#D5EBE2] focus:outline-none focus:ring-2 focus:ring-[#008069]/40"
+                          >
+                            <BookOpen className="h-3 w-3" />
+                            <span>
+                              Source{msg.sources!.length > 1 ? ` (${msg.sources!.length})` : ''}
+                            </span>
+                            {isSourcesOpen ? (
+                              <ChevronUp className="h-3 w-3" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+
+                        <span className="text-[11px] leading-none text-[#667781] select-none">
+                          {msg.timestamp}
+                        </span>
                       </div>
+
+                      {hasSources && isSourcesOpen && (
+                        <div className="mt-2 space-y-1.5 border-t border-black/10 pt-2">
+                          {msg.sources!.map((src, idx) => (
+                            <div
+                              key={`${msg.id}-src-${idx}`}
+                              className="rounded-md bg-[#F7F8FA] px-2.5 py-2 text-xs text-[#3B4A54]"
+                            >
+                              <div className="mb-0.5 font-semibold text-[#006D59]">
+                                Page {src.page}
+                              </div>
+                              <blockquote className="border-l-2 border-[#008069]/40 pl-2 italic text-[#54656F]">
+                                &ldquo;{src.quote}&rdquo;
+                              </blockquote>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
+
+                    {!isUser && msg.usage && (
+                      <div className="mt-1 max-w-[85%] px-1 text-[11px] text-[#54656F] tabular-nums sm:max-w-[75%]">
+                        <span className="font-medium">{msg.usage.stage}</span>
+                        {' · '}in {msg.usage.inputTokens.toLocaleString()}
+                        {' · '}out {msg.usage.outputTokens.toLocaleString()}
+                        {' · '}think {msg.usage.thinkingTokens.toLocaleString()}
+                        {' · '}
+                        {formatCost(msg.usage.estimatedCostUsd)}
+                      </div>
+                    )}
                   </div>
                 );
               })}
