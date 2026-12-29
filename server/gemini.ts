@@ -44,11 +44,13 @@ export interface ChatAnswerResult {
 
 export class ChatServiceError extends Error {
   statusCode: number;
+  usage?: TokenUsage;
 
-  constructor(statusCode: number, message: string) {
+  constructor(statusCode: number, message: string, usage?: TokenUsage) {
     super(message);
     this.name = 'ChatServiceError';
     this.statusCode = statusCode;
+    this.usage = usage;
   }
 }
 
@@ -226,6 +228,28 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface RawUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+}
+
+function extractUsageMetadata(obj: unknown): RawUsageMetadata | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const record = obj as Record<string, unknown>;
+  if (record.usageMetadata && typeof record.usageMetadata === 'object') {
+    return record.usageMetadata as RawUsageMetadata;
+  }
+  if (record.response && typeof record.response === 'object') {
+    const nested = (record.response as Record<string, unknown>).usageMetadata;
+    if (nested && typeof nested === 'object') {
+      return nested as RawUsageMetadata;
+    }
+  }
+  return null;
+}
+
 const SYSTEM_INSTRUCTION = `You are the Alumnx AI Labs Assistant.
 
 STRICT RULES — NEVER BREAK THESE:
@@ -317,6 +341,39 @@ export async function answerFromKnowledgeBase(
 
   let response;
   let lastError: unknown;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let thinkingTokens = 0;
+  let totalTokens = 0;
+  let hasRecordedUsage = false;
+
+  const accumulateUsage = (meta: RawUsageMetadata | null | undefined) => {
+    if (!meta) return;
+    const promptCount = meta.promptTokenCount ?? 0;
+    const candidateCount = meta.candidatesTokenCount ?? 0;
+    const thoughtCount = meta.thoughtsTokenCount ?? 0;
+    const totalCount =
+      meta.totalTokenCount ?? promptCount + candidateCount + thoughtCount;
+
+    if (promptCount > 0 || candidateCount > 0 || thoughtCount > 0 || totalCount > 0) {
+      hasRecordedUsage = true;
+    }
+
+    inputTokens += promptCount;
+    outputTokens += candidateCount;
+    thinkingTokens += thoughtCount;
+    totalTokens += totalCount;
+  };
+
+  const buildUsage = (): TokenUsage => ({
+    stage: 'answer',
+    model,
+    inputTokens,
+    outputTokens,
+    thinkingTokens,
+    totalTokens,
+    estimatedCostUsd: estimateCostUsd(inputTokens, outputTokens, thinkingTokens),
+  });
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
@@ -330,24 +387,31 @@ export async function answerFromKnowledgeBase(
           responseSchema: RESPONSE_SCHEMA,
         },
       });
+      accumulateUsage(response.usageMetadata);
       break;
     } catch (err) {
       lastError = err;
+      accumulateUsage(extractUsageMetadata(err));
+
       if (attempt < MAX_RETRIES && isRetryableError(err)) {
         await sleep(RETRY_DELAYS_MS[attempt] ?? 1500);
         continue;
       }
 
+      const errorUsage = hasRecordedUsage ? buildUsage() : undefined;
+
       if (isRetryableError(err)) {
         throw new ChatServiceError(
           503,
-          'The AI assistant is currently busy. Please wait a moment and try again.'
+          'The AI assistant is currently busy. Please wait a moment and try again.',
+          errorUsage
         );
       }
 
       throw new ChatServiceError(
         502,
-        'Failed to get a response from the AI service. Please check your Gemini API key and model configuration.'
+        'Failed to get a response from the AI service. Please check your Gemini API key and model configuration.',
+        errorUsage
       );
     }
   }
@@ -357,26 +421,12 @@ export async function answerFromKnowledgeBase(
       503,
       lastError instanceof Error && isRetryableError(lastError)
         ? 'The AI assistant is currently busy. Please wait a moment and try again.'
-        : 'Failed to get a response from the AI service.'
+        : 'Failed to get a response from the AI service.',
+      hasRecordedUsage ? buildUsage() : undefined
     );
   }
 
-  const usageMeta = response.usageMetadata;
-  const inputTokens = usageMeta?.promptTokenCount ?? 0;
-  const outputTokens = usageMeta?.candidatesTokenCount ?? 0;
-  const thinkingTokens = usageMeta?.thoughtsTokenCount ?? 0;
-  const totalTokens =
-    usageMeta?.totalTokenCount ?? inputTokens + outputTokens + thinkingTokens;
-
-  const usage: TokenUsage = {
-    stage: 'answer',
-    model,
-    inputTokens,
-    outputTokens,
-    thinkingTokens,
-    totalTokens,
-    estimatedCostUsd: estimateCostUsd(inputTokens, outputTokens, thinkingTokens),
-  };
+  const usage: TokenUsage = buildUsage();
 
   let parsed: RawModelResponse = {};
   try {

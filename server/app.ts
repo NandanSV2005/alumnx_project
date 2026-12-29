@@ -27,7 +27,10 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     res.json(result);
   } catch (err) {
     if (err instanceof ChatServiceError) {
-      res.status(err.statusCode).json({ error: err.message });
+      res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.usage ? { usage: err.usage } : {}),
+      });
       return;
     }
 

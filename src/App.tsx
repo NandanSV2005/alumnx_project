@@ -66,6 +66,7 @@ export default function App() {
   const [isTyping, setIsTyping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openSources, setOpenSources] = useState<Record<string, boolean>>({});
+  const [extraUsages, setExtraUsages] = useState<TokenUsage[]>([]);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -82,14 +83,22 @@ export default function App() {
     let estimatedCostUsd = 0;
     let count = 0;
 
+    const addUsage = (usage: TokenUsage) => {
+      inputTokens += usage.inputTokens;
+      outputTokens += usage.outputTokens;
+      thinkingTokens += usage.thinkingTokens;
+      estimatedCostUsd += usage.estimatedCostUsd;
+      count += 1;
+    };
+
     for (const msg of messages) {
       if (msg.usage) {
-        inputTokens += msg.usage.inputTokens;
-        outputTokens += msg.usage.outputTokens;
-        thinkingTokens += msg.usage.thinkingTokens;
-        estimatedCostUsd += msg.usage.estimatedCostUsd;
-        count += 1;
+        addUsage(msg.usage);
       }
+    }
+
+    for (const usage of extraUsages) {
+      addUsage(usage);
     }
 
     return {
@@ -100,7 +109,7 @@ export default function App() {
       totalTokens: inputTokens + outputTokens + thinkingTokens,
       estimatedCostUsd,
     };
-  }, [messages]);
+  }, [messages, extraUsages]);
 
   function toggleSources(messageId: string) {
     setOpenSources((prev) => ({
@@ -147,6 +156,9 @@ export default function App() {
       const data = (await response.json().catch(() => null)) as ChatApiResponse | null;
 
       if (!response.ok || !data || typeof data.answer !== 'string') {
+        if (data?.usage) {
+          setExtraUsages((prev) => [...prev, data.usage!]);
+        }
         const errorMessage =
           data?.error || `Request failed with status ${response.status}.`;
         throw new Error(errorMessage);
