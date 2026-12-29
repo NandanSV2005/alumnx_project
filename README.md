@@ -53,4 +53,4 @@ npm run preview
 
 ## Vercel Deployment
 
-The Express app is exported from `api/index.ts` and routed via `vercel.json`. Add `GEMINI_API_KEY` (and optionally `GEMINI_MODEL`, `GEMINI_INPUT_PRICE_PER_1M`, `GEMINI_OUTPUT_PRICE_PER_1M`, `GEMINI_THINKING_PRICE_PER_1M`) in your Vercel project's **Environment Variables** before deploying.
+The Express app is exported from `api/index.ts` and routed via `vercel.json`. Add `GEMINI_API_KEY` (and optionally `GEMINI_MODEL=gemini-3.5-flash-lite`, `GEMINI_INPUT_PRICE_PER_1M`, `GEMINI_OUTPUT_PRICE_PER_1M`, `GEMINI_THINKING_PRICE_PER_1M`) in your Vercel project's **Environment Variables** before deploying.

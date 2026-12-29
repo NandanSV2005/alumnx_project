@@ -4,12 +4,12 @@ import { KNOWLEDGE_BASE } from './knowledge.js';
 export const FALLBACK_ANSWER =
   "I don't have that in my information. You can contact support@alumnx.com.";
 
-const DEFAULT_MODEL = 'gemini-2.5-flash';
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_RETRIES = 2;
 const RETRY_DELAYS_MS = [800, 1600];
 
-// Official Gemini 2.5 Flash paid-tier pricing (USD per 1M tokens)
+// Official Gemini 3.5 Flash-Lite paid-tier pricing (USD per 1M tokens)
 // Source: https://ai.google.dev/gemini-api/docs/pricing
 const DEFAULT_INPUT_PRICE_PER_1M = 0.3;
 const DEFAULT_OUTPUT_PRICE_PER_1M = 2.5;
