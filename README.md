@@ -1,12 +1,13 @@
 # Alumnx AI Labs Assistant
 
-A WhatsApp-style web chat application built with React, TypeScript, Vite, Tailwind CSS, and an Express API powered by Gemini (`@google/genai`) with two-stage retrieval (router + BM25 + grounded answer) over the Alumnx AI Labs Knowledge Base.
+A WhatsApp-style web chat application built with React, TypeScript, Vite, Tailwind CSS, Express, Firebase Auth (Google Sign-In), Firestore (server-side only), and Gemini (`@google/genai`) with two-stage retrieval (router + BM25 + grounded answer) over the Alumnx AI Labs Knowledge Base.
 
 ## Prerequisites
 
 - Node.js 20+
 - npm
 - Organisers' Gemini key and base URL
+- Firebase project with Google Sign-In enabled and Firestore database created
 
 ## Setup
 
@@ -15,7 +16,7 @@ npm install
 cp .env.example .env
 ```
 
-Edit `.env` and set `GEMINI_FDE_TALENT_HUNT_KEY`, `GEMINI_BASE_URL`, and `GEMINI_MODEL` (plus optional pricing env vars). Never commit `.env`.
+Fill in `.env` with your Gemini and Firebase (`VITE_FIREBASE_*` + `FIREBASE_*`) variables. Never commit `.env` or any Firebase service account JSON file.
 
 ## Run Locally
 
@@ -23,13 +24,6 @@ Start both the Express API (`http://localhost:3010`) and Vite frontend (`http://
 
 ```bash
 npm run dev
-```
-
-You can also run them separately:
-
-```bash
-npm run dev:server
-npm run dev:client
 ```
 
 ## Build
@@ -40,17 +34,17 @@ Type-check and build the production bundle:
 npm run build
 ```
 
-Preview the production build locally:
-
-```bash
-npm run preview
-```
-
 ## API Endpoints
 
-- `GET /api/health` — returns `{ "ok": true }`
-- `POST /api/chat` — accepts `{ "message": "...", "history": [...] }` (uses the last 8 messages), runs the `router` stage, retrieves the top 4 chunks from `server/knowledge.ts` via BM25, and runs the grounded `answer` stage returning `{ "answer", "found", "sources", "router", "stages", "usage" }`.
+- `GET /api/health` — public health check returning `{ "ok": true }`
+- `GET /api/chats` — list signed-in user's chats (requires `Authorization: Bearer <Firebase ID token>`)
+- `POST /api/chats` — create a new chat for the signed-in user
+- `GET /api/chats/:chatId` — load a chat and its saved messages
+- `DELETE /api/chats/:chatId` — delete a chat and its messages
+- `POST /api/chat` — accepts `{ "chatId"?, "message" }`, enforces 10 messages/minute in Firestore, loads the last 8 messages from Firestore, runs `router` → BM25 top 4 chunks → grounded `answer`, and saves both messages with sources, stage tokens/cost, intent, question type, and sentiment.
 
-## Vercel Deployment
+## Security & Deployment
 
-The Express app is exported from `api/index.ts` and routed via `vercel.json`. Add `GEMINI_FDE_TALENT_HUNT_KEY`, `GEMINI_BASE_URL`, `GEMINI_MODEL`, `GEMINI_INPUT_PRICE_PER_1M`, `GEMINI_OUTPUT_PRICE_PER_1M`, and `GEMINI_THINKING_PRICE_PER_1M` in your Vercel project's **Environment Variables** before deploying.
+- Publish [firestore.rules](firestore.rules) in Firebase Console to deny all direct browser access to Firestore.
+- In Firebase Console → **Authentication → Settings → Authorized domains**, add your Vercel domain (and `localhost` for local dev).
+- Add all variables from `.env.example` in Vercel → **Settings → Environment Variables**, then deploy.

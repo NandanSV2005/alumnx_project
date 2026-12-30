@@ -4,10 +4,13 @@ node_modules/
 # Build output
 dist/
 
-# Environment variables
+# Environment variables & secrets
 .env
 .env.local
 .env.*.local
+*firebase-adminsdk*.json
+serviceAccount*.json
+service-account*.json
 
 # Logs
 *.log

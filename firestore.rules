@@ -1,0 +1,11 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Deny all direct browser/client access.
+    // All Firestore reads and writes go through the authenticated Express server using firebase-admin.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

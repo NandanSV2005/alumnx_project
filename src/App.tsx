@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AlertCircle,
   BookOpen,
@@ -6,21 +15,52 @@ import {
   ChevronDown,
   ChevronUp,
   FileText,
+  LogOut,
+  Menu,
+  MessageSquarePlus,
   Paperclip,
   SendHorizontal,
+  Trash2,
   X,
 } from 'lucide-react';
-import type { ChatMessage, SourceCitation, TokenUsage } from './types/chat';
+import { authedFetch } from './lib/api';
+import {
+  getFirebaseAuth,
+  isFirebaseConfigured,
+  signInWithGoogle,
+  signOutUser,
+} from './lib/firebase';
+import type {
+  ChatMessage,
+  ChatSummary,
+  ConversationTotals,
+  SourceCitation,
+  TokenUsage,
+} from './types/chat';
 
 const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'] as const;
-const MAX_HISTORY_TO_SEND = 8;
 
-function formatTime(date: Date): string {
+function formatTime(input: Date | number): string {
+  const date = typeof input === 'number' ? new Date(input) : input;
   return date.toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+function formatChatListTime(epochMs: number): string {
+  const date = new Date(epochMs);
+  const now = new Date();
+  const isSameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  if (isSameDay) {
+    return formatTime(date);
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
 function formatFileSize(bytes: number): string {
@@ -52,65 +92,306 @@ function createId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+interface StoredMessageDto {
+  id: string;
+  sender: 'user' | 'bot';
+  text: string;
+  createdAt: number;
+  found?: boolean;
+  sources?: SourceCitation[];
+  stages?: TokenUsage[];
+  usage?: TokenUsage;
+  intent?: string;
+  questionType?: string;
+  sentiment?: string;
+}
+
 interface ChatApiResponse {
+  chatId?: string;
+  chat?: ChatSummary;
+  userMessage?: StoredMessageDto;
+  botMessage?: StoredMessageDto;
   answer?: string;
   found?: boolean;
   sources?: SourceCitation[];
   stages?: TokenUsage[];
   usage?: TokenUsage;
+  totals?: ConversationTotals;
   error?: string;
 }
 
+function dtoToMessage(dto: StoredMessageDto): ChatMessage {
+  return {
+    id: dto.id,
+    sender: dto.sender,
+    text: dto.text,
+    createdAt: dto.createdAt,
+    timestamp: formatTime(dto.createdAt),
+    found: dto.found,
+    sources: dto.sources,
+    stages: dto.stages,
+    usage: dto.usage,
+    intent: dto.intent,
+    questionType: dto.questionType,
+    sentiment: dto.sentiment,
+  };
+}
+
 export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [chatsLoading, setChatsLoading] = useState(false);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
   const [input, setInput] = useState('');
   const [isTyping, setIsTyping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openSources, setOpenSources] = useState<Record<string, boolean>>({});
-  const [extraUsages, setExtraUsages] = useState<TokenUsage[]>([]);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    if (!isFirebaseConfigured) {
+      setAuthError(
+        'Firebase client config (VITE_FIREBASE_*) is missing. Add it to your environment variables.'
+      );
+      setAuthLoading(false);
+      return;
+    }
+
+    const auth = getFirebaseAuth();
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthLoading(false);
+      if (!firebaseUser) {
+        setChats([]);
+        setActiveChatId(null);
+        setMessages([]);
+        setOpenSources({});
+        setError(null);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  const loadChatMessages = useCallback(async (chatId: string) => {
+    setMessagesLoading(true);
+    setError(null);
+    try {
+      const response = await authedFetch(`/api/chats/${encodeURIComponent(chatId)}`);
+      const data = (await response.json().catch(() => null)) as {
+        chat?: ChatSummary;
+        messages?: StoredMessageDto[];
+        error?: string;
+      } | null;
+
+      if (!response.ok || !data) {
+        throw new Error(data?.error || 'Failed to load chat.');
+      }
+
+      setActiveChatId(chatId);
+      setMessages(Array.isArray(data.messages) ? data.messages.map(dtoToMessage) : []);
+      setOpenSources({});
+      if (data.chat) {
+        setChats((prev) => {
+          const exists = prev.some((c) => c.id === data.chat!.id);
+          if (!exists) return [data.chat!, ...prev];
+          return prev.map((c) => (c.id === data.chat!.id ? data.chat! : c));
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load chat.';
+      setError(msg);
+    } finally {
+      setMessagesLoading(false);
+    }
+  }, []);
+
+  const loadChats = useCallback(async () => {
+    setChatsLoading(true);
+    setError(null);
+    try {
+      const response = await authedFetch('/api/chats');
+      const data = (await response.json().catch(() => null)) as {
+        chats?: ChatSummary[];
+        error?: string;
+      } | null;
+
+      if (!response.ok || !data) {
+        throw new Error(data?.error || 'Failed to load saved chats.');
+      }
+
+      const list = Array.isArray(data.chats) ? data.chats : [];
+      setChats(list);
+
+      if (list.length > 0) {
+        await loadChatMessages(list[0].id);
+      } else {
+        setActiveChatId(null);
+        setMessages([]);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load chats.';
+      setError(msg);
+    } finally {
+      setChatsLoading(false);
+    }
+  }, [loadChatMessages]);
+
+  useEffect(() => {
+    if (user) {
+      void loadChats();
+    }
+  }, [user, loadChats]);
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isTyping]);
 
+  const activeChat = useMemo(
+    () => chats.find((c) => c.id === activeChatId) ?? null,
+    [chats, activeChatId]
+  );
+
+  // Use persisted chat totals from Firestore (stays exact after refresh and includes failed-call usage)
   const conversationTotals = useMemo(() => {
+    if (activeChat && activeChat.totals.queryCount > 0) {
+      return activeChat.totals;
+    }
+
     let inputTokens = 0;
     let outputTokens = 0;
     let thinkingTokens = 0;
+    let totalTokens = 0;
     let estimatedCostUsd = 0;
-    let count = 0;
-
-    const addUsage = (usage: TokenUsage) => {
-      inputTokens += usage.inputTokens;
-      outputTokens += usage.outputTokens;
-      thinkingTokens += usage.thinkingTokens;
-      estimatedCostUsd += usage.estimatedCostUsd;
-      count += 1;
-    };
+    let queryCount = 0;
 
     for (const msg of messages) {
       if (msg.usage) {
-        addUsage(msg.usage);
+        inputTokens += msg.usage.inputTokens;
+        outputTokens += msg.usage.outputTokens;
+        thinkingTokens += msg.usage.thinkingTokens;
+        totalTokens += msg.usage.totalTokens;
+        estimatedCostUsd += msg.usage.estimatedCostUsd;
+        queryCount += 1;
       }
     }
 
-    for (const usage of extraUsages) {
-      addUsage(usage);
-    }
-
     return {
-      count,
       inputTokens,
       outputTokens,
       thinkingTokens,
-      totalTokens: inputTokens + outputTokens + thinkingTokens,
+      totalTokens,
       estimatedCostUsd,
+      queryCount,
     };
-  }, [messages, extraUsages]);
+  }, [activeChat, messages]);
+
+  async function handleSignIn() {
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Google sign-in failed. Please try again.';
+      setAuthError(msg);
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleSignOut() {
+    setError(null);
+    try {
+      await signOutUser();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to sign out.';
+      setError(msg);
+    }
+  }
+
+  async function handleNewChat() {
+    if (isTyping) return;
+    setError(null);
+    try {
+      const response = await authedFetch('/api/chats', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = (await response.json().catch(() => null)) as {
+        chat?: ChatSummary;
+        error?: string;
+      } | null;
+
+      if (!response.ok || !data?.chat) {
+        throw new Error(data?.error || 'Failed to create new chat.');
+      }
+
+      setChats((prev) => [data.chat!, ...prev]);
+      setActiveChatId(data.chat.id);
+      setMessages([]);
+      setOpenSources({});
+      setMobileSidebarOpen(false);
+      textInputRef.current?.focus();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create new chat.';
+      setError(msg);
+    }
+  }
+
+  async function handleSelectChat(chatId: string) {
+    if (isTyping) return;
+    setMobileSidebarOpen(false);
+    if (chatId === activeChatId) return;
+    await loadChatMessages(chatId);
+  }
+
+  async function handleDeleteChat(chatId: string) {
+    if (isTyping) return;
+    setError(null);
+    try {
+      const response = await authedFetch(`/api/chats/${encodeURIComponent(chatId)}`, {
+        method: 'DELETE',
+      });
+      const data = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+      } | null;
+
+      if (!response.ok) {
+        throw new Error(data?.error || 'Failed to delete chat.');
+      }
+
+      const remaining = chats.filter((c) => c.id !== chatId);
+      setChats(remaining);
+
+      if (activeChatId === chatId) {
+        if (remaining.length > 0) {
+          await loadChatMessages(remaining[0].id);
+        } else {
+          setActiveChatId(null);
+          setMessages([]);
+          setOpenSources({});
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete chat.';
+      setError(msg);
+    }
+  }
 
   function toggleSources(messageId: string) {
     setOpenSources((prev) => ({
@@ -127,56 +408,74 @@ export default function App() {
     setError(null);
     setInput('');
 
-    const history = messages
-      .filter((msg) => typeof msg.text === 'string' && msg.text.trim().length > 0)
-      .slice(-MAX_HISTORY_TO_SEND)
-      .map((msg) => ({
-        role: msg.sender === 'user' ? 'user' : 'assistant',
-        text: msg.text!,
-      }));
-
-    const userMessage: ChatMessage = {
-      id: createId(),
+    const optimisticUserId = createId();
+    const optimisticUserMessage: ChatMessage = {
+      id: optimisticUserId,
       sender: 'user',
       text: trimmed,
       timestamp: formatTime(new Date()),
     };
 
-    setMessages((prev) => [...prev, userMessage]);
+    setMessages((prev) => [...prev, optimisticUserMessage]);
     setIsTyping(true);
 
     try {
-      const response = await fetch('/api/chat', {
+      const response = await authedFetch('/api/chat', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ message: trimmed, history }),
+        body: JSON.stringify({
+          ...(activeChatId ? { chatId: activeChatId } : {}),
+          message: trimmed,
+        }),
       });
 
       const data = (await response.json().catch(() => null)) as ChatApiResponse | null;
 
       if (!response.ok || !data || typeof data.answer !== 'string') {
-        if (data?.usage) {
-          setExtraUsages((prev) => [...prev, data.usage!]);
+        if (data?.totals && (data.chatId || activeChatId)) {
+          const targetId = data.chatId ?? activeChatId!;
+          setChats((prev) =>
+            prev.map((c) => (c.id === targetId ? { ...c, totals: data.totals! } : c))
+          );
         }
         const errorMessage =
           data?.error || `Request failed with status ${response.status}.`;
         throw new Error(errorMessage);
       }
 
-      const botMessage: ChatMessage = {
-        id: createId(),
-        sender: 'bot',
-        text: data.answer,
-        found: data.found,
-        sources: Array.isArray(data.sources) ? data.sources : [],
-        stages: Array.isArray(data.stages) ? data.stages : undefined,
-        usage: data.usage,
-        timestamp: formatTime(new Date()),
-      };
+      const savedChatId = data.chatId ?? activeChatId;
+      if (savedChatId) {
+        setActiveChatId(savedChatId);
+      }
 
-      setMessages((prev) => [...prev, botMessage]);
+      if (data.chat) {
+        const updatedChat = data.chat;
+        setChats((prev) => {
+          const filtered = prev.filter((c) => c.id !== updatedChat.id);
+          return [updatedChat, ...filtered];
+        });
+      }
+
+      const botMessage: ChatMessage = data.botMessage
+        ? dtoToMessage(data.botMessage)
+        : {
+            id: createId(),
+            sender: 'bot',
+            text: data.answer,
+            found: data.found,
+            sources: Array.isArray(data.sources) ? data.sources : [],
+            stages: Array.isArray(data.stages) ? data.stages : undefined,
+            usage: data.usage,
+            timestamp: formatTime(new Date()),
+          };
+
+      setMessages((prev) => {
+        const replaced = data.userMessage
+          ? prev.map((m) =>
+              m.id === optimisticUserId ? dtoToMessage(data.userMessage!) : m
+            )
+          : prev;
+        return [...replaced, botMessage];
+      });
     } catch (err) {
       const message =
         err instanceof Error && err.message
@@ -226,260 +525,471 @@ export default function App() {
     setMessages((prev) => [...prev, attachmentMessage]);
   }
 
+  // Loading auth state
+  if (authLoading) {
+    return (
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-[#D1D7DB] px-4">
+        <div className="rounded-lg bg-white px-6 py-5 text-sm text-[#54656F] shadow-md">
+          Loading Alumnx AI Labs Assistant…
+        </div>
+      </div>
+    );
+  }
+
+  // Signed-out login screen
+  if (!user) {
+    return (
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-[#D1D7DB] px-4">
+        <div className="w-full max-w-md overflow-hidden rounded-xl bg-white shadow-xl">
+          <div className="flex items-center gap-3 bg-[#008069] px-6 py-5 text-white">
+            <div
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-white/15"
+              aria-hidden="true"
+            >
+              <Bot className="h-6 w-6 text-white" />
+            </div>
+            <div>
+              <h1 className="text-lg font-semibold leading-tight">
+                Alumnx AI Labs Assistant
+              </h1>
+              <p className="text-xs text-emerald-100">
+                Sign in to access your saved chats
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-4 px-6 py-6">
+            <p className="text-sm leading-relaxed text-[#54656F]">
+              Ask questions about Alumnx AI Labs programs, curriculum, fees, projects,
+              and the FDE Talent Hunt. Your conversations are saved privately to your
+              account.
+            </p>
+
+            {authError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleSignIn}
+              disabled={signingIn || !isFirebaseConfigured}
+              className="flex w-full items-center justify-center gap-2.5 rounded-lg bg-[#008069] px-4 py-2.5 text-sm font-medium text-white shadow-xs transition-colors hover:bg-[#006D59] focus:outline-none focus:ring-2 focus:ring-[#008069] focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <span>{signingIn ? 'Signing in…' : 'Sign in with Google'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="h-[100dvh] w-full bg-[#D1D7DB] md:flex md:items-center md:justify-center md:p-4">
-      <div className="flex h-full w-full flex-col overflow-hidden bg-[#EFEAE2] md:h-[calc(100dvh-2rem)] md:max-h-[920px] md:max-w-4xl md:rounded-lg md:shadow-xl">
-        {/* WhatsApp-style green header */}
-        <header className="flex shrink-0 items-center gap-3 bg-[#008069] px-4 py-3 text-white shadow-sm">
+      <div className="relative flex h-full w-full overflow-hidden bg-[#EFEAE2] md:h-[calc(100dvh-2rem)] md:max-h-[920px] md:max-w-6xl md:rounded-lg md:shadow-xl">
+        {/* Mobile sidebar backdrop */}
+        {mobileSidebarOpen && (
           <div
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/15"
+            className="fixed inset-0 z-20 bg-black/40 md:hidden"
+            onClick={() => setMobileSidebarOpen(false)}
             aria-hidden="true"
-          >
-            <Bot className="h-5 w-5 text-white" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h1 className="truncate text-base font-semibold leading-tight sm:text-lg">
-              Alumnx AI Labs Assistant
-            </h1>
-            {isTyping && (
-              <p className="text-xs leading-tight text-emerald-100">typing...</p>
-            )}
-          </div>
-        </header>
-
-        {/* Conversation token & cost total bar */}
-        {conversationTotals.count > 0 && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-black/10 bg-[#E7F3EE] px-4 py-1.5 text-[11px] text-[#3B4A54]">
-            <span className="font-medium text-[#006D59]">Conversation total</span>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums">
-              <span>In: {conversationTotals.inputTokens.toLocaleString()}</span>
-              <span>Out: {conversationTotals.outputTokens.toLocaleString()}</span>
-              <span>Think: {conversationTotals.thinkingTokens.toLocaleString()}</span>
-              <span className="font-semibold text-[#111B21]">
-                Est. cost: {formatCost(conversationTotals.estimatedCostUsd)}
-              </span>
-            </div>
-          </div>
+          />
         )}
 
-        {/* Chat messages area */}
-        <main
-          className="chat-wallpaper flex-1 overflow-y-auto px-3 py-4 sm:px-6"
-          aria-live="polite"
+        {/* WhatsApp-style chat list sidebar */}
+        <aside
+          className={`fixed inset-y-0 left-0 z-30 flex w-72 flex-col border-r border-black/10 bg-white transition-transform duration-200 md:static md:w-80 md:translate-x-0 ${
+            mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
         >
-          {messages.length === 0 && !isTyping ? (
-            <div className="flex h-full items-center justify-center">
-              <div className="max-w-sm rounded-lg bg-[#FFF8C5]/90 px-4 py-2.5 text-center text-xs text-[#54656F] shadow-xs sm:text-sm">
-                Ask about Alumnx AI Labs programs, curriculum, fees, projects, or attach a{' '}
-                <span className="font-medium">.pdf</span> /{' '}
-                <span className="font-medium">.docx</span> file (up to 4 MB).
+          {/* Sidebar user & actions header */}
+          <div className="flex shrink-0 items-center justify-between gap-2 bg-[#F0F2F5] px-3 py-3 border-b border-black/10">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {user.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName ?? 'User'}
+                  className="h-9 w-9 shrink-0 rounded-full object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#008069] text-sm font-semibold text-white">
+                  {(user.displayName ?? user.email ?? 'U').slice(0, 1).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium text-[#111B21]">
+                  {user.displayName || 'User'}
+                </p>
+                {user.email && (
+                  <p className="truncate text-[11px] text-[#667781]">{user.email}</p>
+                )}
               </div>
             </div>
-          ) : (
-            <div className="mx-auto flex max-w-3xl flex-col gap-2.5">
-              {messages.map((msg) => {
-                const isUser = msg.sender === 'user';
-                const hasSources = !isUser && Array.isArray(msg.sources) && msg.sources.length > 0;
-                const isSourcesOpen = Boolean(openSources[msg.id]);
 
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={handleNewChat}
+                title="New chat"
+                aria-label="New chat"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[#54656F] transition-colors hover:bg-black/10 focus:outline-none focus:ring-2 focus:ring-[#008069]"
+              >
+                <MessageSquarePlus className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                title="Sign out"
+                aria-label="Sign out"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[#54656F] transition-colors hover:bg-black/10 focus:outline-none focus:ring-2 focus:ring-[#008069]"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileSidebarOpen(false)}
+                aria-label="Close chat list"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[#54656F] hover:bg-black/10 md:hidden"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Chat list */}
+          <div className="flex-1 overflow-y-auto divide-y divide-black/5">
+            {chatsLoading ? (
+              <div className="px-4 py-6 text-center text-xs text-[#667781]">
+                Loading chats…
+              </div>
+            ) : chats.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-[#667781]">
+                No saved chats yet. Start typing or click New chat.
+              </div>
+            ) : (
+              chats.map((chat) => {
+                const isActive = chat.id === activeChatId;
                 return (
                   <div
-                    key={msg.id}
-                    className={`flex w-full flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                    key={chat.id}
+                    className={`group flex items-center gap-2 px-3 py-3 transition-colors ${
+                      isActive ? 'bg-[#F0F2F5]' : 'hover:bg-[#F5F6F6]'
+                    }`}
                   >
-                    <div
-                      className={`relative max-w-[85%] rounded-lg px-3 py-2 text-[#111B21] shadow-xs sm:max-w-[75%] ${
-                        isUser
-                          ? 'rounded-tr-none bg-[#D9FDD3]'
-                          : 'rounded-tl-none bg-white'
-                      }`}
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectChat(chat.id)}
+                      className="min-w-0 flex-1 text-left focus:outline-none"
                     >
-                      {msg.attachment && (
-                        <div className="flex items-center gap-2.5 rounded-md bg-black/5 px-2.5 py-2">
-                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#008069] text-white">
-                            <FileText className="h-5 w-5" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="break-all text-sm font-medium leading-snug text-[#111B21]">
-                              {msg.attachment.name}
-                            </p>
-                            <p className="text-[11px] uppercase text-[#667781]">
-                              {msg.attachment.extension.slice(1)} &middot;{' '}
-                              {formatFileSize(msg.attachment.size)}
-                            </p>
-                          </div>
-                        </div>
-                      )}
-
-                      {msg.text && (
-                        <p className="whitespace-pre-wrap break-words text-[15px] leading-relaxed">
-                          {msg.text}
+                      <div className="flex items-baseline justify-between gap-2">
+                        <p className="truncate text-sm font-medium text-[#111B21]">
+                          {chat.title}
                         </p>
-                      )}
-
-                      <div className="mt-1 flex items-center justify-between gap-3">
-                        {hasSources ? (
-                          <button
-                            type="button"
-                            onClick={() => toggleSources(msg.id)}
-                            aria-expanded={isSourcesOpen}
-                            className="inline-flex items-center gap-1 rounded bg-[#E7F3EE] px-2 py-0.5 text-[11px] font-medium text-[#006D59] transition-colors hover:bg-[#D5EBE2] focus:outline-none focus:ring-2 focus:ring-[#008069]/40"
-                          >
-                            <BookOpen className="h-3 w-3" />
-                            <span>
-                              Source{msg.sources!.length > 1 ? ` (${msg.sources!.length})` : ''}
-                            </span>
-                            {isSourcesOpen ? (
-                              <ChevronUp className="h-3 w-3" />
-                            ) : (
-                              <ChevronDown className="h-3 w-3" />
-                            )}
-                          </button>
-                        ) : (
-                          <span />
-                        )}
-
-                        <span className="text-[11px] leading-none text-[#667781] select-none">
-                          {msg.timestamp}
+                        <span className="shrink-0 text-[11px] text-[#667781]">
+                          {formatChatListTime(chat.updatedAt)}
                         </span>
                       </div>
+                      <p className="mt-0.5 truncate text-xs text-[#667781]">
+                        {chat.lastMessagePreview || 'No messages yet'}
+                      </p>
+                    </button>
 
-                      {hasSources && isSourcesOpen && (
-                        <div className="mt-2 space-y-1.5 border-t border-black/10 pt-2">
-                          {msg.sources!.map((src, idx) => (
-                            <div
-                              key={`${msg.id}-src-${idx}`}
-                              className="rounded-md bg-[#F7F8FA] px-2.5 py-2 text-xs text-[#3B4A54]"
-                            >
-                              <div className="mb-0.5 font-semibold text-[#006D59]">
-                                Page {src.page}
-                              </div>
-                              <blockquote className="border-l-2 border-[#008069]/40 pl-2 italic text-[#54656F]">
-                                &ldquo;{src.quote}&rdquo;
-                              </blockquote>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteChat(chat.id)}
+                      title="Delete chat"
+                      aria-label={`Delete chat ${chat.title}`}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#8696A0] transition-colors hover:bg-red-50 hover:text-red-600 focus:outline-none focus:ring-2 focus:ring-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </aside>
+
+        {/* Main chat pane */}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#EFEAE2]">
+          {/* WhatsApp-style green header */}
+          <header className="flex shrink-0 items-center gap-3 bg-[#008069] px-3 py-3 text-white shadow-sm sm:px-4">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Open chat list"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-white/10 focus:outline-none focus:ring-2 focus:ring-white/40 md:hidden"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+
+            <div
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/15"
+              aria-hidden="true"
+            >
+              <Bot className="h-5 w-5 text-white" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-base font-semibold leading-tight sm:text-lg">
+                Alumnx AI Labs Assistant
+              </h1>
+              {isTyping ? (
+                <p className="text-xs leading-tight text-emerald-100">typing...</p>
+              ) : activeChat ? (
+                <p className="truncate text-xs leading-tight text-emerald-100">
+                  {activeChat.title}
+                </p>
+              ) : null}
+            </div>
+          </header>
+
+          {/* Conversation token & cost total bar */}
+          {conversationTotals.queryCount > 0 && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-black/10 bg-[#E7F3EE] px-4 py-1.5 text-[11px] text-[#3B4A54]">
+              <span className="font-medium text-[#006D59]">Conversation total</span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums">
+                <span>In: {conversationTotals.inputTokens.toLocaleString()}</span>
+                <span>Out: {conversationTotals.outputTokens.toLocaleString()}</span>
+                <span>Think: {conversationTotals.thinkingTokens.toLocaleString()}</span>
+                <span className="font-semibold text-[#111B21]">
+                  Est. cost: {formatCost(conversationTotals.estimatedCostUsd)}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Chat messages area */}
+          <main
+            className="chat-wallpaper flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+            aria-live="polite"
+          >
+            {messagesLoading ? (
+              <div className="flex h-full items-center justify-center">
+                <div className="rounded-lg bg-white/90 px-4 py-2 text-xs text-[#54656F] shadow-xs">
+                  Loading messages…
+                </div>
+              </div>
+            ) : messages.length === 0 && !isTyping ? (
+              <div className="flex h-full items-center justify-center">
+                <div className="max-w-sm rounded-lg bg-[#FFF8C5]/90 px-4 py-2.5 text-center text-xs text-[#54656F] shadow-xs sm:text-sm">
+                  Ask about Alumnx AI Labs programs, curriculum, fees, projects, or attach a{' '}
+                  <span className="font-medium">.pdf</span> /{' '}
+                  <span className="font-medium">.docx</span> file (up to 4 MB).
+                </div>
+              </div>
+            ) : (
+              <div className="mx-auto flex max-w-3xl flex-col gap-2.5">
+                {messages.map((msg) => {
+                  const isUser = msg.sender === 'user';
+                  const hasSources =
+                    !isUser && Array.isArray(msg.sources) && msg.sources.length > 0;
+                  const isSourcesOpen = Boolean(openSources[msg.id]);
+
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`flex w-full flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                    >
+                      <div
+                        className={`relative max-w-[85%] rounded-lg px-3 py-2 text-[#111B21] shadow-xs sm:max-w-[75%] ${
+                          isUser
+                            ? 'rounded-tr-none bg-[#D9FDD3]'
+                            : 'rounded-tl-none bg-white'
+                        }`}
+                      >
+                        {msg.attachment && (
+                          <div className="flex items-center gap-2.5 rounded-md bg-black/5 px-2.5 py-2">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#008069] text-white">
+                              <FileText className="h-5 w-5" />
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="break-all text-sm font-medium leading-snug text-[#111B21]">
+                                {msg.attachment.name}
+                              </p>
+                              <p className="text-[11px] uppercase text-[#667781]">
+                                {msg.attachment.extension.slice(1)} &middot;{' '}
+                                {formatFileSize(msg.attachment.size)}
+                              </p>
+                            </div>
+                          </div>
+                        )}
 
-                    {!isUser && (msg.stages?.length || msg.usage) && (
-                      <div className="mt-1 max-w-[85%] space-y-0.5 px-1 text-[11px] text-[#54656F] tabular-nums sm:max-w-[75%]">
-                        {msg.stages && msg.stages.length > 0 && (
-                          <div className="flex flex-col gap-0.5">
-                            {msg.stages.map((st, idx) => (
-                              <div key={`${msg.id}-stage-${st.stage}-${idx}`}>
-                                <span className="font-medium">{st.stage}</span>
-                                {' · '}in {st.inputTokens.toLocaleString()}
-                                {' · '}out {st.outputTokens.toLocaleString()}
-                                {' · '}think {st.thinkingTokens.toLocaleString()}
-                                {' · '}
-                                {formatCost(st.estimatedCostUsd)}
+                        {msg.text && (
+                          <p className="whitespace-pre-wrap break-words text-[15px] leading-relaxed">
+                            {msg.text}
+                          </p>
+                        )}
+
+                        <div className="mt-1 flex items-center justify-between gap-3">
+                          {hasSources ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleSources(msg.id)}
+                              aria-expanded={isSourcesOpen}
+                              className="inline-flex items-center gap-1 rounded bg-[#E7F3EE] px-2 py-0.5 text-[11px] font-medium text-[#006D59] transition-colors hover:bg-[#D5EBE2] focus:outline-none focus:ring-2 focus:ring-[#008069]/40"
+                            >
+                              <BookOpen className="h-3 w-3" />
+                              <span>
+                                Source{msg.sources!.length > 1 ? ` (${msg.sources!.length})` : ''}
+                              </span>
+                              {isSourcesOpen ? (
+                                <ChevronUp className="h-3 w-3" />
+                              ) : (
+                                <ChevronDown className="h-3 w-3" />
+                              )}
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+
+                          <span className="text-[11px] leading-none text-[#667781] select-none">
+                            {msg.timestamp}
+                          </span>
+                        </div>
+
+                        {hasSources && isSourcesOpen && (
+                          <div className="mt-2 space-y-1.5 border-t border-black/10 pt-2">
+                            {msg.sources!.map((src, idx) => (
+                              <div
+                                key={`${msg.id}-src-${idx}`}
+                                className="rounded-md bg-[#F7F8FA] px-2.5 py-2 text-xs text-[#3B4A54]"
+                              >
+                                <div className="mb-0.5 font-semibold text-[#006D59]">
+                                  Page {src.page}
+                                </div>
+                                <blockquote className="border-l-2 border-[#008069]/40 pl-2 italic text-[#54656F]">
+                                  &ldquo;{src.quote}&rdquo;
+                                </blockquote>
                               </div>
                             ))}
                           </div>
                         )}
-                        {msg.usage && (
-                          <div className="font-medium text-[#3B4A54]">
-                            <span>query total</span>
-                            {' · '}in {msg.usage.inputTokens.toLocaleString()}
-                            {' · '}out {msg.usage.outputTokens.toLocaleString()}
-                            {' · '}think {msg.usage.thinkingTokens.toLocaleString()}
-                            {' · '}
-                            {formatCost(msg.usage.estimatedCostUsd)}
-                          </div>
-                        )}
                       </div>
-                    )}
-                  </div>
-                );
-              })}
 
-              {isTyping && (
-                <div className="flex w-full justify-start">
-                  <div
-                    className="flex items-center gap-1 rounded-lg rounded-tl-none bg-white px-4 py-3 shadow-xs"
-                    role="status"
-                    aria-label="Assistant is typing"
-                  >
-                    <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
-                    <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
-                    <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
-                  </div>
-                </div>
-              )}
+                      {!isUser && (msg.stages?.length || msg.usage) && (
+                        <div className="mt-1 max-w-[85%] space-y-0.5 px-1 text-[11px] text-[#54656F] tabular-nums sm:max-w-[75%]">
+                          {msg.stages && msg.stages.length > 0 && (
+                            <div className="flex flex-col gap-0.5">
+                              {msg.stages.map((st, idx) => (
+                                <div key={`${msg.id}-stage-${st.stage}-${idx}`}>
+                                  <span className="font-medium">{st.stage}</span>
+                                  {' · '}in {st.inputTokens.toLocaleString()}
+                                  {' · '}out {st.outputTokens.toLocaleString()}
+                                  {' · '}think {st.thinkingTokens.toLocaleString()}
+                                  {' · '}
+                                  {formatCost(st.estimatedCostUsd)}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {msg.usage && (
+                            <div className="font-medium text-[#3B4A54]">
+                              <span>query total</span>
+                              {' · '}in {msg.usage.inputTokens.toLocaleString()}
+                              {' · '}out {msg.usage.outputTokens.toLocaleString()}
+                              {' · '}think {msg.usage.thinkingTokens.toLocaleString()}
+                              {' · '}
+                              {formatCost(msg.usage.estimatedCostUsd)}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
 
-              <div ref={messagesEndRef} />
+                {isTyping && (
+                  <div className="flex w-full justify-start">
+                    <div
+                      className="flex items-center gap-1 rounded-lg rounded-tl-none bg-white px-4 py-3 shadow-xs"
+                      role="status"
+                      aria-label="Assistant is typing"
+                    >
+                      <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
+                      <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
+                      <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
+                    </div>
+                  </div>
+                )}
+
+                <div ref={messagesEndRef} />
+              </div>
+            )}
+          </main>
+
+          {/* Error banner */}
+          {error && (
+            <div
+              role="alert"
+              className="flex shrink-0 items-center justify-between gap-3 border-t border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-800"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+                <span className="break-words">{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="rounded p-1 text-red-600 hover:bg-red-100 focus:outline-none focus:ring-2 focus:ring-red-400"
+                aria-label="Dismiss error"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
           )}
-        </main>
 
-        {/* Error banner */}
-        {error && (
-          <div
-            role="alert"
-            className="flex shrink-0 items-center justify-between gap-3 border-t border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-800"
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
-              <span className="break-words">{error}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setError(null)}
-              className="rounded p-1 text-red-600 hover:bg-red-100 focus:outline-none focus:ring-2 focus:ring-red-400"
-              aria-label="Dismiss error"
+          {/* Composer footer */}
+          <footer className="shrink-0 border-t border-black/5 bg-[#F0F2F5] px-2 py-2.5 sm:px-4">
+            <form
+              onSubmit={handleSubmit}
+              className="mx-auto flex max-w-3xl items-center gap-2"
             >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                onChange={handleFileChange}
+                className="hidden"
+                aria-hidden="true"
+              />
 
-        {/* Composer footer */}
-        <footer className="shrink-0 border-t border-black/5 bg-[#F0F2F5] px-2 py-2.5 sm:px-4">
-          <form
-            onSubmit={handleSubmit}
-            className="mx-auto flex max-w-3xl items-center gap-2"
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-              onChange={handleFileChange}
-              className="hidden"
-              aria-hidden="true"
-            />
+              <button
+                type="button"
+                onClick={handleAttachClick}
+                title="Attach .pdf or .docx (max 4 MB)"
+                aria-label="Attach .pdf or .docx file"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#54656F] transition-colors hover:bg-black/5 focus:outline-none focus:ring-2 focus:ring-[#008069]"
+              >
+                <Paperclip className="h-5 w-5" />
+              </button>
 
-            <button
-              type="button"
-              onClick={handleAttachClick}
-              title="Attach .pdf or .docx (max 4 MB)"
-              aria-label="Attach .pdf or .docx file"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#54656F] transition-colors hover:bg-black/5 focus:outline-none focus:ring-2 focus:ring-[#008069]"
-            >
-              <Paperclip className="h-5 w-5" />
-            </button>
+              <input
+                ref={textInputRef}
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder="Type a message"
+                aria-label="Type a message"
+                className="h-10 min-w-0 flex-1 rounded-full bg-white px-4 text-[15px] text-[#111B21] placeholder-[#667781] shadow-xs outline-none focus:ring-2 focus:ring-[#008069]/40"
+              />
 
-            <input
-              ref={textInputRef}
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="Type a message"
-              aria-label="Type a message"
-              className="h-10 min-w-0 flex-1 rounded-full bg-white px-4 text-[15px] text-[#111B21] placeholder-[#667781] shadow-xs outline-none focus:ring-2 focus:ring-[#008069]/40"
-            />
-
-            <button
-              type="submit"
-              disabled={!input.trim() || isTyping}
-              aria-label="Send message"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#008069] text-white transition-colors hover:bg-[#006D59] focus:outline-none focus:ring-2 focus:ring-[#008069] focus:ring-offset-1 disabled:cursor-not-allowed disabled:bg-[#8696A0]/50"
-            >
-              <SendHorizontal className="h-5 w-5" />
-            </button>
-          </form>
-        </footer>
+              <button
+                type="submit"
+                disabled={!input.trim() || isTyping}
+                aria-label="Send message"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#008069] text-white transition-colors hover:bg-[#006D59] focus:outline-none focus:ring-2 focus:ring-[#008069] focus:ring-offset-1 disabled:cursor-not-allowed disabled:bg-[#8696A0]/50"
+              >
+                <SendHorizontal className="h-5 w-5" />
+              </button>
+            </form>
+          </footer>
+        </div>
       </div>
     </div>
   );
