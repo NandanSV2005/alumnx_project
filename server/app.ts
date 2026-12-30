@@ -1,5 +1,6 @@
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
 import {
   checkAndConsumeRateLimit,
   createUserChat,
@@ -10,20 +11,42 @@ import {
   loadRecentHistory,
   recordFailedCallUsage,
   saveBotMessage,
+  saveJobRecommendationMessage,
+  saveResumeProfileSummary,
+  saveResumeUploadMessage,
   saveUserMessage,
+  type ResumeSummary,
 } from './chatStore.js';
 import {
   AuthError,
   verifyIdTokenFromRequest,
   type AuthenticatedUser,
 } from './firebaseAdmin.js';
-import { answerFromKnowledgeBase, ChatServiceError } from './gemini.js';
+import {
+  answerFromKnowledgeBase,
+  ChatServiceError,
+  combineStageUsages,
+  type TokenUsage,
+} from './gemini.js';
+import { rankJobsForResume } from './jobRanker.js';
+import { searchJobsViaMcp } from './mcpJobs.js';
+import {
+  extractResumeProfile,
+  extractTextFromResume,
+  scrubPii,
+} from './resume.js';
 
 interface AuthenticatedRequest extends Request {
   user?: AuthenticatedUser;
 }
 
 const app = express();
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 4 * 1024 * 1024, // 4 MB
+  },
+});
 
 app.use(cors());
 app.use(express.json());
@@ -207,5 +230,190 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res: Respon
     });
   }
 });
+
+function handleResumeUploadMiddleware(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      res.status(400).json({ error: 'File is too large. Maximum allowed size is 4 MB.' });
+      return;
+    }
+    res.status(400).json({ error: 'Failed to process uploaded file.' });
+  });
+}
+
+app.post(
+  '/api/resume',
+  requireAuth,
+  handleResumeUploadMiddleware,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Please upload a .pdf or .docx resume file.' });
+      return;
+    }
+
+    const lowerName = file.originalname.toLowerCase();
+    const extension: '.pdf' | '.docx' | null = lowerName.endsWith('.pdf')
+      ? '.pdf'
+      : lowerName.endsWith('.docx')
+        ? '.docx'
+        : null;
+
+    if (!extension) {
+      res.status(400).json({ error: 'Only .pdf and .docx files are allowed.' });
+      return;
+    }
+
+    const uid = req.user!.uid;
+    const requestedChatId =
+      typeof req.body?.chatId === 'string' && req.body.chatId.trim().length > 0
+        ? req.body.chatId.trim()
+        : null;
+
+    let activeChatId: string | null = null;
+    const recordedStages: TokenUsage[] = [];
+
+    try {
+      const rateLimit = await checkAndConsumeRateLimit(uid);
+      if (!rateLimit.allowed) {
+        res.status(429).json({
+          error: `Rate limit reached (10 messages per minute). Please wait ${rateLimit.retryAfterSeconds}s and try again.`,
+        });
+        return;
+      }
+
+      let chatId: string;
+      if (requestedChatId) {
+        const exists = await ensureUserChatExists(uid, requestedChatId);
+        if (!exists) {
+          res.status(404).json({ error: 'Chat not found.' });
+          return;
+        }
+        chatId = requestedChatId;
+      } else {
+        const created = await createUserChat(uid);
+        chatId = created.id;
+      }
+      activeChatId = chatId;
+
+      // 1. Read text from PDF (unpdf) or DOCX (mammoth)
+      const rawText = await extractTextFromResume(file.buffer, file.originalname);
+
+      // 2. Scrub PII (email, phone, address) BEFORE sending to Gemini or MCP
+      const scrubbedText = scrubPii(rawText);
+
+      // 3. Extract structured skills, experience, and projects via Gemini
+      const { profile, usage: extractUsage } = await extractResumeProfile(scrubbedText);
+      recordedStages.push(extractUsage);
+
+      // 4. Save ONLY skills, experience level, and projects (never file or full text)
+      await saveResumeProfileSummary(uid, profile);
+
+      // 5. Save user attachment bubble in chat history
+      const userMessage = await saveResumeUploadMessage(uid, chatId, {
+        name: file.originalname,
+        size: file.size,
+        extension,
+      });
+
+      // 6. Query Alumnx MCP search_jobs_by_resume for ~15 jobs (allowlist only, never post_job)
+      const mcpJobs = await searchJobsViaMcp(scrubbedText, 15);
+
+      // 7. Filter by experience, score matching skills, verify proof lines, pick best 5
+      const { recommendations, upskilling } = rankJobsForResume(
+        mcpJobs,
+        profile,
+        scrubbedText,
+        5
+      );
+
+      const resumeSummary: ResumeSummary = {
+        skillsCount: profile.skills.length,
+        experienceLevel: profile.experience.level,
+        experienceYears: profile.experience.years,
+        projectsCount: profile.projects.length,
+        topSkills: profile.skills.slice(0, 8).map((s) => s.name),
+      };
+
+      const totalUsage = combineStageUsages(recordedStages, extractUsage.model);
+      const summaryText =
+        recommendations.length > 0
+          ? `Found ${recommendations.length} top matching job${recommendations.length === 1 ? '' : 's'} from Alumnx based on your resume (${profile.skills.length} verified skills, ${profile.experience.level} level).`
+          : 'No matching jobs were found on Alumnx right now for your current skills and experience.';
+
+      // 8. Save job cards message & update persisted chat totals
+      const { message: botMessage, chat } = await saveJobRecommendationMessage(
+        uid,
+        chatId,
+        {
+          text: summaryText,
+          resumeSummary,
+          jobRecommendations: recommendations,
+          upskilling,
+          stages: recordedStages,
+          usage: totalUsage,
+        }
+      );
+
+      res.json({
+        chatId,
+        chat,
+        userMessage,
+        botMessage,
+        resumeSummary,
+        jobRecommendations: recommendations,
+        upskilling,
+        stages: recordedStages,
+        usage: totalUsage,
+      });
+    } catch (err) {
+      const stagesToReport =
+        err instanceof ChatServiceError && err.stages?.length
+          ? err.stages
+          : recordedStages;
+      const usageToReport =
+        err instanceof ChatServiceError && err.usage
+          ? err.usage
+          : stagesToReport.length > 0
+            ? combineStageUsages(stagesToReport, stagesToReport[0].model)
+            : undefined;
+
+      let totals;
+      if (usageToReport && activeChatId) {
+        try {
+          totals = await recordFailedCallUsage(uid, activeChatId, usageToReport);
+        } catch {
+          // Best effort
+        }
+      }
+
+      if (err instanceof ChatServiceError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          ...(activeChatId ? { chatId: activeChatId } : {}),
+          ...(totals ? { totals } : {}),
+          ...(usageToReport ? { usage: usageToReport } : {}),
+          ...(stagesToReport.length > 0 ? { stages: stagesToReport } : {}),
+        });
+        return;
+      }
+
+      res.status(500).json({
+        error: 'An unexpected error occurred while analysing your resume.',
+        ...(activeChatId ? { chatId: activeChatId } : {}),
+        ...(totals ? { totals } : {}),
+        ...(usageToReport ? { usage: usageToReport } : {}),
+      });
+    }
+  }
+);
 
 export default app;

@@ -12,14 +12,18 @@ import {
   AlertCircle,
   BookOpen,
   Bot,
+  Briefcase,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   FileText,
+  GraduationCap,
   LogOut,
   Menu,
   MessageSquarePlus,
   Paperclip,
   SendHorizontal,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -34,8 +38,12 @@ import type {
   ChatMessage,
   ChatSummary,
   ConversationTotals,
+  FileAttachment,
+  RankedJobRecommendation,
+  ResumeSummary,
   SourceCitation,
   TokenUsage,
+  UpskillingRecommendation,
 } from './types/chat';
 
 const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
@@ -97,6 +105,7 @@ interface StoredMessageDto {
   sender: 'user' | 'bot';
   text: string;
   createdAt: number;
+  attachment?: FileAttachment;
   found?: boolean;
   sources?: SourceCitation[];
   stages?: TokenUsage[];
@@ -104,6 +113,9 @@ interface StoredMessageDto {
   intent?: string;
   questionType?: string;
   sentiment?: string;
+  resumeSummary?: ResumeSummary;
+  jobRecommendations?: RankedJobRecommendation[];
+  upskilling?: UpskillingRecommendation | null;
 }
 
 interface ChatApiResponse {
@@ -117,6 +129,9 @@ interface ChatApiResponse {
   stages?: TokenUsage[];
   usage?: TokenUsage;
   totals?: ConversationTotals;
+  resumeSummary?: ResumeSummary;
+  jobRecommendations?: RankedJobRecommendation[];
+  upskilling?: UpskillingRecommendation | null;
   error?: string;
 }
 
@@ -127,6 +142,7 @@ function dtoToMessage(dto: StoredMessageDto): ChatMessage {
     text: dto.text,
     createdAt: dto.createdAt,
     timestamp: formatTime(dto.createdAt),
+    attachment: dto.attachment,
     found: dto.found,
     sources: dto.sources,
     stages: dto.stages,
@@ -134,6 +150,9 @@ function dtoToMessage(dto: StoredMessageDto): ChatMessage {
     intent: dto.intent,
     questionType: dto.questionType,
     sentiment: dto.sentiment,
+    resumeSummary: dto.resumeSummary,
+    jobRecommendations: dto.jobRecommendations,
+    upskilling: dto.upskilling,
   };
 }
 
@@ -154,6 +173,10 @@ export default function App() {
   const [isTyping, setIsTyping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openSources, setOpenSources] = useState<Record<string, boolean>>({});
+  const [pendingResume, setPendingResume] = useState<{
+    file: File;
+    extension: '.pdf' | '.docx';
+  } | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -511,8 +534,19 @@ export default function App() {
     }
 
     setError(null);
-    const attachmentMessage: ChatMessage = {
-      id: createId(),
+    setPendingResume({ file, extension });
+  }
+
+  async function handleConfirmResumeUpload() {
+    if (!pendingResume || isTyping) return;
+
+    const { file, extension } = pendingResume;
+    setPendingResume(null);
+    setError(null);
+
+    const optimisticUserId = createId();
+    const optimisticUserMessage: ChatMessage = {
+      id: optimisticUserId,
       sender: 'user',
       attachment: {
         name: file.name,
@@ -522,7 +556,67 @@ export default function App() {
       timestamp: formatTime(new Date()),
     };
 
-    setMessages((prev) => [...prev, attachmentMessage]);
+    setMessages((prev) => [...prev, optimisticUserMessage]);
+    setIsTyping(true);
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      if (activeChatId) {
+        formData.append('chatId', activeChatId);
+      }
+
+      const response = await authedFetch('/api/resume', {
+        method: 'POST',
+        body: formData,
+      });
+
+      const data = (await response.json().catch(() => null)) as ChatApiResponse | null;
+
+      if (!response.ok || !data || !data.botMessage) {
+        if (data?.totals && (data.chatId || activeChatId)) {
+          const targetId = data.chatId ?? activeChatId!;
+          setChats((prev) =>
+            prev.map((c) => (c.id === targetId ? { ...c, totals: data.totals! } : c))
+          );
+        }
+        const errorMessage =
+          data?.error || `Resume analysis failed with status ${response.status}.`;
+        throw new Error(errorMessage);
+      }
+
+      const savedChatId = data.chatId ?? activeChatId;
+      if (savedChatId) {
+        setActiveChatId(savedChatId);
+      }
+
+      if (data.chat) {
+        const updatedChat = data.chat;
+        setChats((prev) => {
+          const filtered = prev.filter((c) => c.id !== updatedChat.id);
+          return [updatedChat, ...filtered];
+        });
+      }
+
+      const botMessage = dtoToMessage(data.botMessage);
+
+      setMessages((prev) => {
+        const replaced = data.userMessage
+          ? prev.map((m) =>
+              m.id === optimisticUserId ? dtoToMessage(data.userMessage!) : m
+            )
+          : prev;
+        return [...replaced, botMessage];
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to analyse resume. Please try again.';
+      setError(message);
+    } finally {
+      setIsTyping(false);
+    }
   }
 
   // Loading auth state
@@ -826,6 +920,141 @@ export default function App() {
                           </p>
                         )}
 
+                        {msg.resumeSummary && (
+                          <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
+                            <span className="rounded-full bg-[#E7F3EE] px-2 py-0.5 font-medium text-[#006D59]">
+                              {msg.resumeSummary.skillsCount} verified skills
+                            </span>
+                            <span className="rounded-full bg-[#F0F2F5] px-2 py-0.5 text-[#3B4A54] capitalize">
+                              {msg.resumeSummary.experienceLevel} ({msg.resumeSummary.experienceYears} yrs)
+                            </span>
+                            <span className="rounded-full bg-[#F0F2F5] px-2 py-0.5 text-[#3B4A54]">
+                              {msg.resumeSummary.projectsCount} projects
+                            </span>
+                          </div>
+                        )}
+
+                        {msg.jobRecommendations && msg.jobRecommendations.length > 0 && (
+                          <div className="mt-2.5 space-y-2.5">
+                            {msg.jobRecommendations.map((job, idx) => (
+                              <div
+                                key={`${msg.id}-job-${idx}`}
+                                className="rounded-lg border border-black/10 bg-[#F7F8FA] p-3 text-xs text-[#111B21]"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5 font-semibold text-sm text-[#111B21]">
+                                      <Briefcase className="h-3.5 w-3.5 shrink-0 text-[#008069]" />
+                                      <span className="break-words">{job.title}</span>
+                                    </div>
+                                    <p className="mt-0.5 text-[#54656F]">
+                                      {job.company || 'Company'} · {job.experienceText} ·{' '}
+                                      {job.location}
+                                    </p>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                      job.score >= 70
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : job.score >= 50
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-rose-100 text-rose-800'
+                                    }`}
+                                  >
+                                    {job.score}% match
+                                  </span>
+                                </div>
+
+                                {job.matchedSkills.length > 0 && (
+                                  <div className="mt-2 space-y-1">
+                                    <p className="font-medium text-[#006D59]">
+                                      Matched skills (resume proof):
+                                    </p>
+                                    <ul className="space-y-1">
+                                      {job.matchedSkills.map((m, mIdx) => (
+                                        <li
+                                          key={`${msg.id}-job-${idx}-m-${mIdx}`}
+                                          className="rounded bg-white px-2 py-1 border border-black/5"
+                                        >
+                                          <span className="font-semibold text-[#111B21]">
+                                            {m.skill}:
+                                          </span>{' '}
+                                          <span className="italic text-[#54656F]">
+                                            &ldquo;{m.proofLine}&rdquo;
+                                          </span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+
+                                {job.missingSkills.length > 0 && (
+                                  <div className="mt-2">
+                                    <p className="font-medium text-[#54656F]">Missing skills:</p>
+                                    <div className="mt-1 flex flex-wrap gap-1">
+                                      {job.missingSkills.map((ms, msIdx) => (
+                                        <span
+                                          key={`${msg.id}-job-${idx}-ms-${msIdx}`}
+                                          className="rounded bg-rose-50 px-1.5 py-0.5 text-[11px] text-rose-700 border border-rose-200/70"
+                                        >
+                                          {ms}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {job.highlights.length > 0 && (
+                                  <div className="mt-2">
+                                    <p className="font-medium text-[#3B4A54]">
+                                      What to highlight (
+                                      {job.highlightType === 'experience'
+                                        ? 'Experience'
+                                        : 'Projects'}
+                                      ):
+                                    </p>
+                                    <ul className="mt-0.5 list-disc pl-4 text-[#54656F]">
+                                      {job.highlights.map((h, hIdx) => (
+                                        <li key={`${msg.id}-job-${idx}-h-${hIdx}`}>{h}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+
+                                {job.applyUrl && (
+                                  <div className="mt-2.5">
+                                    <a
+                                      href={job.applyUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded-md bg-[#008069] px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-[#006D59]"
+                                    >
+                                      <span>Apply on Alumnx</span>
+                                      <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {msg.upskilling && (
+                          <div className="mt-2.5 rounded-lg border border-amber-300/80 bg-amber-50 p-3 text-xs text-amber-950">
+                            <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                              <GraduationCap className="h-4 w-4 shrink-0" />
+                              <span>Upskilling Suggestion: {msg.upskilling.courseName}</span>
+                            </div>
+                            <p className="mt-1 text-amber-900/90">{msg.upskilling.reason}</p>
+                            <p className="mt-1 text-amber-950">
+                              {msg.upskilling.details}{' '}
+                              <span className="font-medium text-amber-800">
+                                (Page {msg.upskilling.page})
+                              </span>
+                            </p>
+                          </div>
+                        )}
+
                         <div className="mt-1 flex items-center justify-between gap-3">
                           {hasSources ? (
                             <button
@@ -922,6 +1151,45 @@ export default function App() {
               </div>
             )}
           </main>
+
+          {/* Resume privacy notice & upload confirmation */}
+          {pendingResume && (
+            <div className="shrink-0 border-t border-emerald-200 bg-[#E7F3EE] px-4 py-2.5 text-xs text-[#111B21]">
+              <div className="mx-auto flex max-w-3xl flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2">
+                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#008069]" />
+                  <div className="min-w-0">
+                    <p className="font-medium text-[#006D59] break-all">
+                      Ready to analyse: {pendingResume.file.name} (
+                      {formatFileSize(pendingResume.file.size)})
+                    </p>
+                    <p className="text-[#3B4A54]">
+                      Privacy notice: Email, phone, and address are removed before
+                      analysis. Only your skills, experience level, and projects are
+                      saved — never the file or full resume text.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingResume(null)}
+                    className="rounded-md border border-black/15 bg-white px-2.5 py-1.5 text-xs font-medium text-[#3B4A54] hover:bg-black/5"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleConfirmResumeUpload()}
+                    disabled={isTyping}
+                    className="rounded-md bg-[#008069] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#006D59] disabled:opacity-60"
+                  >
+                    Upload &amp; Find Jobs
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Error banner */}
           {error && (

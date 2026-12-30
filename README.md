@@ -42,6 +42,7 @@ npm run build
 - `GET /api/chats/:chatId` — load a chat and its saved messages
 - `DELETE /api/chats/:chatId` — delete a chat and its messages
 - `POST /api/chat` — accepts `{ "chatId"?, "message" }`, enforces 10 messages/minute in Firestore, loads the last 8 messages from Firestore, runs `router` → BM25 top 4 chunks → grounded `answer`, and saves both messages with sources, stage tokens/cost, intent, question type, and sentiment.
+- `POST /api/resume` — multipart upload (`.pdf` or `.docx`, max 4 MB), strips PII (email/phone/address), extracts structured skills/experience/projects with Gemini, queries Alumnx MCP `search_jobs_by_resume`, deterministically ranks the best 5 jobs with verified resume proof lines, offers KB-grounded upskilling if best score < 50, and saves job cards + token usage in Firestore chat history.
 
 ## Security & Deployment
 

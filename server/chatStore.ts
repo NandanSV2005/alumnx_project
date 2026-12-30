@@ -5,6 +5,11 @@ import type {
   SourceCitation,
   TokenUsage,
 } from './gemini.js';
+import type {
+  RankedJobRecommendation,
+  UpskillingRecommendation,
+} from './jobRanker.js';
+import type { ResumeProfile } from './resume.js';
 
 const RATE_LIMIT_MAX_MESSAGES = 10;
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -28,11 +33,26 @@ export interface ChatSummary {
   totals: ConversationTotals;
 }
 
+export interface StoredAttachment {
+  name: string;
+  size: number;
+  extension: '.pdf' | '.docx';
+}
+
+export interface ResumeSummary {
+  skillsCount: number;
+  experienceLevel: 'fresher' | 'early' | 'mid' | 'senior';
+  experienceYears: number;
+  projectsCount: number;
+  topSkills: string[];
+}
+
 export interface StoredMessage {
   id: string;
   sender: 'user' | 'bot';
   text: string;
   createdAt: number;
+  attachment?: StoredAttachment;
   found?: boolean;
   sources?: SourceCitation[];
   stages?: TokenUsage[];
@@ -40,6 +60,9 @@ export interface StoredMessage {
   intent?: string;
   questionType?: string;
   sentiment?: string;
+  resumeSummary?: ResumeSummary;
+  jobRecommendations?: RankedJobRecommendation[];
+  upskilling?: UpskillingRecommendation | null;
 }
 
 function emptyTotals(): ConversationTotals {
@@ -224,6 +247,18 @@ export async function getUserChatWithMessages(
       ...(typeof m.intent === 'string' ? { intent: m.intent } : {}),
       ...(typeof m.questionType === 'string' ? { questionType: m.questionType } : {}),
       ...(typeof m.sentiment === 'string' ? { sentiment: m.sentiment } : {}),
+      ...(m.attachment && typeof m.attachment === 'object'
+        ? { attachment: m.attachment as StoredAttachment }
+        : {}),
+      ...(m.resumeSummary && typeof m.resumeSummary === 'object'
+        ? { resumeSummary: m.resumeSummary as ResumeSummary }
+        : {}),
+      ...(Array.isArray(m.jobRecommendations)
+        ? { jobRecommendations: m.jobRecommendations as RankedJobRecommendation[] }
+        : {}),
+      ...(m.upskilling && typeof m.upskilling === 'object'
+        ? { upskilling: m.upskilling as UpskillingRecommendation }
+        : {}),
     };
   });
 
@@ -452,4 +487,159 @@ export async function recordFailedCallUsage(
     );
     return nextTotals;
   });
+}
+
+// Privacy: stores ONLY structured skills, experience level/roles, and projects — never the file or full resume text.
+export async function saveResumeProfileSummary(
+  uid: string,
+  profile: ResumeProfile
+): Promise<void> {
+  const db = getAdminDb();
+  await db
+    .collection('users')
+    .doc(uid)
+    .collection('resumeProfile')
+    .doc('latest')
+    .set({
+      skills: profile.skills.map((s) => s.name),
+      experienceLevel: profile.experience.level,
+      experienceYears: profile.experience.years,
+      projects: profile.projects.map((p) => ({
+        name: p.name,
+        summary: p.summary,
+        skills: p.skills,
+      })),
+      updatedAt: Date.now(),
+    });
+}
+
+export async function saveResumeUploadMessage(
+  uid: string,
+  chatId: string,
+  attachment: StoredAttachment
+): Promise<StoredMessage> {
+  const now = Date.now();
+  const msgRef = chatMessagesCollection(uid, chatId).doc();
+  const cRef = chatDocRef(uid, chatId);
+  const db = getAdminDb();
+
+  const message: StoredMessage = {
+    id: msgRef.id,
+    sender: 'user',
+    text: '',
+    attachment,
+    createdAt: now,
+  };
+
+  await db.runTransaction(async (tx) => {
+    const chatSnap = await tx.get(cRef);
+    const currentTitle = chatSnap.data()?.title;
+    const shouldSetTitle =
+      typeof currentTitle !== 'string' ||
+      currentTitle.trim().length === 0 ||
+      currentTitle === 'New chat';
+
+    tx.set(msgRef, {
+      sender: 'user',
+      text: '',
+      attachment,
+      createdAt: now,
+    });
+
+    tx.set(
+      cRef,
+      {
+        ...(shouldSetTitle ? { title: truncate(`Resume: ${attachment.name}`, 48) } : {}),
+        updatedAt: now,
+        lastMessagePreview: truncate(`Resume: ${attachment.name}`, 80),
+      },
+      { merge: true }
+    );
+  });
+
+  return message;
+}
+
+export async function saveJobRecommendationMessage(
+  uid: string,
+  chatId: string,
+  payload: {
+    text: string;
+    resumeSummary: ResumeSummary;
+    jobRecommendations: RankedJobRecommendation[];
+    upskilling: UpskillingRecommendation | null;
+    stages: TokenUsage[];
+    usage: TokenUsage;
+  }
+): Promise<{ message: StoredMessage; chat: ChatSummary }> {
+  const now = Date.now();
+  const msgRef = chatMessagesCollection(uid, chatId).doc();
+  const cRef = chatDocRef(uid, chatId);
+  const db = getAdminDb();
+
+  const storedMessage: StoredMessage = {
+    id: msgRef.id,
+    sender: 'bot',
+    text: payload.text,
+    createdAt: now,
+    resumeSummary: payload.resumeSummary,
+    jobRecommendations: payload.jobRecommendations,
+    ...(payload.upskilling ? { upskilling: payload.upskilling } : {}),
+    stages: payload.stages,
+    usage: payload.usage,
+    intent: 'resume_job_match',
+    questionType: 'other',
+    sentiment: 'neutral',
+  };
+
+  let updatedChat: ChatSummary = {
+    id: chatId,
+    title: 'New chat',
+    createdAt: now,
+    updatedAt: now,
+    lastMessagePreview: truncate(payload.text, 80),
+    totals: addUsageToTotals(emptyTotals(), payload.usage),
+  };
+
+  await db.runTransaction(async (tx) => {
+    const chatSnap = await tx.get(cRef);
+    const data = chatSnap.data() ?? {};
+    const prevTotals = parseTotals(data.totals);
+    const nextTotals = addUsageToTotals(prevTotals, payload.usage);
+
+    tx.set(msgRef, {
+      sender: 'bot',
+      text: payload.text,
+      createdAt: now,
+      resumeSummary: payload.resumeSummary,
+      jobRecommendations: payload.jobRecommendations,
+      ...(payload.upskilling ? { upskilling: payload.upskilling } : {}),
+      stages: payload.stages,
+      usage: payload.usage,
+      intent: 'resume_job_match',
+      questionType: 'other',
+      sentiment: 'neutral',
+    });
+
+    tx.set(
+      cRef,
+      {
+        updatedAt: now,
+        lastMessagePreview: truncate(payload.text, 80),
+        totals: nextTotals,
+      },
+      { merge: true }
+    );
+
+    updatedChat = {
+      id: chatId,
+      title: typeof data.title === 'string' && data.title ? data.title : 'New chat',
+      createdAt: typeof data.createdAt === 'number' ? data.createdAt : now,
+      updatedAt: now,
+      lastMessagePreview: truncate(payload.text, 80),
+      totals: nextTotals,
+    };
+  });
+
+  return { message: storedMessage, chat: updatedChat };
 }

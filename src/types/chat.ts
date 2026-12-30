@@ -39,6 +39,40 @@ export interface ChatSummary {
   totals: ConversationTotals;
 }
 
+export interface VerifiedSkillMatch {
+  skill: string;
+  proofLine: string;
+}
+
+export interface RankedJobRecommendation {
+  title: string;
+  company: string;
+  experienceText: string;
+  location: string;
+  applyUrl: string | null;
+  score: number;
+  experienceEligible: boolean;
+  matchedSkills: VerifiedSkillMatch[];
+  missingSkills: string[];
+  highlightType: 'experience' | 'projects';
+  highlights: string[];
+}
+
+export interface UpskillingRecommendation {
+  reason: string;
+  courseName: string;
+  details: string;
+  page: number;
+}
+
+export interface ResumeSummary {
+  skillsCount: number;
+  experienceLevel: 'fresher' | 'early' | 'mid' | 'senior';
+  experienceYears: number;
+  projectsCount: number;
+  topSkills: string[];
+}
+
 export interface ChatMessage {
   id: string;
   sender: MessageSender;
@@ -53,4 +87,7 @@ export interface ChatMessage {
   intent?: string;
   questionType?: string;
   sentiment?: string;
+  resumeSummary?: ResumeSummary;
+  jobRecommendations?: RankedJobRecommendation[];
+  upskilling?: UpskillingRecommendation | null;
 }

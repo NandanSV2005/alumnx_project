@@ -27,7 +27,7 @@ export interface SourceCitation {
   quote: string;
 }
 
-export type UsageStage = 'router' | 'answer' | 'total';
+export type UsageStage = 'router' | 'answer' | 'resume_extract' | 'total';
 
 export interface TokenUsage {
   stage: UsageStage;
@@ -459,11 +459,48 @@ const ANSWER_SCHEMA = {
 interface StageCallParams {
   ai: GoogleGenAI;
   model: string;
-  stage: 'router' | 'answer';
+  stage: 'router' | 'answer' | 'resume_extract';
   systemInstruction: string;
   responseSchema: Record<string, unknown>;
   contents: Array<{ role: string; parts: Array<{ text: string }> }>;
   priorStages: TokenUsage[];
+}
+
+export function createGeminiClientAndModel(): { ai: GoogleGenAI; model: string } {
+  const apiKey = process.env.GEMINI_FDE_TALENT_HUNT_KEY?.trim();
+  if (!apiKey) {
+    throw new ChatServiceError(
+      500,
+      'GEMINI_FDE_TALENT_HUNT_KEY is not configured on the server. Please add it to your environment variables.'
+    );
+  }
+  const baseUrl = process.env.GEMINI_BASE_URL?.trim();
+  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
+  const ai = new GoogleGenAI({
+    apiKey,
+    ...(baseUrl ? { httpOptions: { baseUrl } } : {}),
+  });
+  return { ai, model };
+}
+
+export async function runGeminiJsonStage(params: {
+  stage: 'router' | 'answer' | 'resume_extract';
+  systemInstruction: string;
+  responseSchema: Record<string, unknown>;
+  userPrompt: string;
+  priorStages?: TokenUsage[];
+}): Promise<{ text: string; usage: TokenUsage; model: string }> {
+  const { ai, model } = createGeminiClientAndModel();
+  const res = await callGeminiStage({
+    ai,
+    model,
+    stage: params.stage,
+    systemInstruction: params.systemInstruction,
+    responseSchema: params.responseSchema,
+    contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
+    priorStages: params.priorStages ?? [],
+  });
+  return { ...res, model };
 }
 
 async function callGeminiStage(
