@@ -56,6 +56,7 @@ interface ChatApiResponse {
   answer?: string;
   found?: boolean;
   sources?: SourceCitation[];
+  stages?: TokenUsage[];
   usage?: TokenUsage;
   error?: string;
 }
@@ -170,6 +171,7 @@ export default function App() {
         text: data.answer,
         found: data.found,
         sources: Array.isArray(data.sources) ? data.sources : [],
+        stages: Array.isArray(data.stages) ? data.stages : undefined,
         usage: data.usage,
         timestamp: formatTime(new Date()),
       };
@@ -361,14 +363,32 @@ export default function App() {
                       )}
                     </div>
 
-                    {!isUser && msg.usage && (
-                      <div className="mt-1 max-w-[85%] px-1 text-[11px] text-[#54656F] tabular-nums sm:max-w-[75%]">
-                        <span className="font-medium">{msg.usage.stage}</span>
-                        {' · '}in {msg.usage.inputTokens.toLocaleString()}
-                        {' · '}out {msg.usage.outputTokens.toLocaleString()}
-                        {' · '}think {msg.usage.thinkingTokens.toLocaleString()}
-                        {' · '}
-                        {formatCost(msg.usage.estimatedCostUsd)}
+                    {!isUser && (msg.stages?.length || msg.usage) && (
+                      <div className="mt-1 max-w-[85%] space-y-0.5 px-1 text-[11px] text-[#54656F] tabular-nums sm:max-w-[75%]">
+                        {msg.stages && msg.stages.length > 0 && (
+                          <div className="flex flex-col gap-0.5">
+                            {msg.stages.map((st, idx) => (
+                              <div key={`${msg.id}-stage-${st.stage}-${idx}`}>
+                                <span className="font-medium">{st.stage}</span>
+                                {' · '}in {st.inputTokens.toLocaleString()}
+                                {' · '}out {st.outputTokens.toLocaleString()}
+                                {' · '}think {st.thinkingTokens.toLocaleString()}
+                                {' · '}
+                                {formatCost(st.estimatedCostUsd)}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {msg.usage && (
+                          <div className="font-medium text-[#3B4A54]">
+                            <span>query total</span>
+                            {' · '}in {msg.usage.inputTokens.toLocaleString()}
+                            {' · '}out {msg.usage.outputTokens.toLocaleString()}
+                            {' · '}think {msg.usage.thinkingTokens.toLocaleString()}
+                            {' · '}
+                            {formatCost(msg.usage.estimatedCostUsd)}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

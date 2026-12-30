@@ -30,6 +30,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       res.status(err.statusCode).json({
         error: err.message,
         ...(err.usage ? { usage: err.usage } : {}),
+        ...(err.stages ? { stages: err.stages } : {}),
       });
       return;
     }

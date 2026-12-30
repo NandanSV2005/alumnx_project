@@ -29,5 +29,6 @@ export interface ChatMessage {
   attachment?: FileAttachment;
   found?: boolean;
   sources?: SourceCitation[];
+  stages?: TokenUsage[];
   usage?: TokenUsage;
 }
