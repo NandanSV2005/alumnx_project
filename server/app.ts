@@ -344,10 +344,11 @@ app.post(
       };
 
       const totalUsage = combineStageUsages(recordedStages, extractUsage.model);
+      const bestScore = recommendations.length > 0 ? recommendations[0].score : 0;
       const summaryText =
-        recommendations.length > 0
+        recommendations.length > 0 && bestScore >= 50
           ? `Found ${recommendations.length} top matching job${recommendations.length === 1 ? '' : 's'} from Alumnx based on your resume (${profile.skills.length} verified skills, ${profile.experience.level} level).`
-          : 'No matching jobs were found on Alumnx right now for your current skills and experience.';
+          : 'No strong match found for your resume.';
 
       // 8. Save job cards message & update persisted chat totals
       const { message: botMessage, chat } = await saveJobRecommendationMessage(

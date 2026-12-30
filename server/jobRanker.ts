@@ -11,6 +11,7 @@ import {
 export interface VerifiedSkillMatch {
   skill: string;
   proofLine: string;
+  source?: 'project' | 'experience' | 'skills';
 }
 
 export interface RankedJobRecommendation {
@@ -185,7 +186,48 @@ function findCoveredMissingSkills(
   return covered;
 }
 
-function buildSelfStudyProjects(skills: string[]): string[] {
+const PROGRAMMING_SKILLS = new Set([
+  'python', 'javascript', 'js', 'typescript', 'ts', 'java', 'c', 'c++', 'c#',
+  'go', 'golang', 'rust', 'ruby', 'php', 'swift', 'kotlin', 'scala', 'r',
+  'sql', 'mysql', 'postgresql', 'postgres', 'mongodb', 'redis',
+  'react', 'reactjs', 'angular', 'vue', 'next.js', 'nextjs', 'svelte',
+  'node.js', 'nodejs', 'express', 'fastapi', 'django', 'flask', 'spring',
+  'html', 'css', 'tailwind', 'git', 'docker', 'kubernetes', 'k8s',
+  'aws', 'gcp', 'azure', 'linux', 'bash', 'graphql', 'rest', 'api', 'apis',
+  'pytorch', 'tensorflow', 'scikit-learn', 'pandas', 'numpy',
+  'langchain', 'langgraph', 'rag', 'mcp', 'llm', 'llms', 'machine learning',
+  'deep learning', 'computer vision', 'nlp', 'software engineering',
+]);
+
+const SOFTWARE_ROLE_REGEX =
+  /\b(software|developer|engineer|programmer|coder|frontend|front-end|backend|back-end|full[\s-]?stack|devops|sre|data\s+scientist|ml|ai|sdet|qa\s+automation|web\s+dev|mobile\s+dev|app\s+dev|architect)\b/i;
+
+const SKILLS_LIST_LINE_REGEX =
+  /^\s*(technical\s+skills|core\s+skills|key\s+skills|skills|technologies|tech\s+stack|tools)\s*[:\-]/i;
+
+export function hasProgrammingOrSoftwareBackground(profile: ResumeProfile): boolean {
+  const hasCodingSkill = profile.skills.some((s) => {
+    const terms = getSkillSearchTerms(s.name);
+    return terms.some((t) => PROGRAMMING_SKILLS.has(t));
+  });
+  if (hasCodingSkill) return true;
+
+  const hasSoftwareRole = profile.experience.roles.some((r) =>
+    SOFTWARE_ROLE_REGEX.test(`${r.title} ${r.proofLine}`)
+  );
+  if (hasSoftwareRole) return true;
+
+  return false;
+}
+
+function buildSelfStudyProjects(skills: string[], beginnerMode: boolean): string[] {
+  if (beginnerMode) {
+    const focus = skills.slice(0, 2).join(' and ');
+    return [
+      `Build a small starter script or web app using ${focus || 'Python and Git'} to automate a simple everyday task, and push it to GitHub with a clear README.`,
+      `Create a tiny API-backed mini project (for example a simple tracker or Q&A tool) using ${skills[1] ?? 'Python'} and deploy it live.`,
+    ];
+  }
   if (skills.length === 0) {
     return [
       'Build and deploy a focused portfolio project solving a real workflow problem with a clear README and evaluation.',
@@ -224,12 +266,18 @@ export function buildUpskillingRecommendation(
   const topMissing = uniqueMissing.slice(0, 4);
   const normalizedKb = normalizeForMatch(KNOWLEDGE_BASE);
   const years = profile.experience.years;
+  const hasTechBackground = hasProgrammingOrSoftwareBackground(profile);
   const isFresher = years < 1 || profile.experience.level === 'fresher';
-  const isAcceleratorRange = !isFresher && years >= 1 && years <= 8;
+  const isAcceleratorEligible =
+    !isFresher && years >= 1 && years <= 8 && hasTechBackground;
   const isSenior = !isFresher && (years > 8 || profile.experience.level === 'senior');
 
-  // 1. AI FDE Accelerator: ONLY for 1 to 8 years of experience AND only if its KB curriculum covers >= 1 missing skill
-  if (isAcceleratorRange && normalizedKb.includes(normalizeForMatch('AI FDE Accelerator'))) {
+  // 1. AI FDE Accelerator: ONLY if programming skills or software work AND 1 to 8 years of that work
+  //    AND its KB curriculum covers >= 1 missing skill
+  if (
+    isAcceleratorEligible &&
+    normalizedKb.includes(normalizeForMatch('AI FDE Accelerator'))
+  ) {
     const covered = findCoveredMissingSkills(uniqueMissing, NORMALIZED_ACCELERATOR_CURRICULUM);
     if (covered.length > 0) {
       return {
@@ -260,19 +308,26 @@ export function buildUpskillingRecommendation(
     }
   }
 
-  // 3. Otherwise (including freshers, or when no Alumnx program covers the missing skills):
-  //    suggest missing skills and 1-2 small projects, with NO Alumnx course (never suggest FDE Talent Hunt as a course).
-  const suggestedProjects = buildSelfStudyProjects(topMissing);
-  const skillsLabel =
-    topMissing.length > 0 ? topMissing.join(', ') : 'the key role requirements';
+  // 3. Otherwise (including freshers, non-software backgrounds, or uncovered missing skills):
+  //    suggest beginner/missing skills and 1-2 small projects, with NO Alumnx course.
+  const beginnerMode = !hasTechBackground;
+  const suggestedSkills = beginnerMode
+    ? ['Python', 'Git', 'SQL', 'REST APIs']
+    : topMissing.length > 0
+      ? topMissing
+      : ['Python', 'Git', 'APIs'];
+  const suggestedProjects = buildSelfStudyProjects(suggestedSkills, beginnerMode);
+  const skillsLabel = suggestedSkills.join(', ');
 
   return {
-    reason: `Your best job match score is ${bestScore}% (below 50%). Focus on building practical proof in ${skillsLabel}.`,
+    reason: beginnerMode
+      ? `Your best job match score is ${bestScore}% (below 50%). Start by building foundational programming skills (${skillsLabel}).`
+      : `Your best job match score is ${bestScore}% (below 50%). Focus on building practical proof in ${skillsLabel}.`,
     courseName: null,
     coveredSkills: [],
     details: `Practice ${skillsLabel} through 1–2 small deployed projects you can show and explain.`,
     page: null,
-    suggestedSkills: topMissing,
+    suggestedSkills,
     suggestedProjects,
   };
 }
@@ -289,6 +344,17 @@ export function rankJobsForResume(
   const normalizedResume = normalizeForMatch(scrubbedResumeText);
   const resumeLines = getResumeLines(scrubbedResumeText);
 
+  // Separate verified project/experience proof lines from skills-list lines
+  const projectProofLines = profile.projects
+    .map((p) => p.proofLine)
+    .filter((line) => lineExistsInResume(line, normalizedResume));
+  const experienceProofLines = profile.experience.roles
+    .map((r) => r.proofLine)
+    .filter((line) => lineExistsInResume(line, normalizedResume));
+  const nonSkillsResumeLines = resumeLines.filter(
+    (line) => !SKILLS_LIST_LINE_REGEX.test(line)
+  );
+
   // Map normalized extracted skill names -> verified proof lines
   const extractedSkillProofs = new Map<string, string>();
   for (const s of profile.skills) {
@@ -297,7 +363,25 @@ export function rankJobsForResume(
     }
   }
 
-  const ranked: RankedJobRecommendation[] = [];
+  const findProofInLines = (
+    searchTerms: string[],
+    lines: string[]
+  ): string | null => {
+    for (const line of lines) {
+      const normLine = normalizeForMatch(line);
+      if (searchTerms.some((term) => term.length >= 2 && containsWholeTerm(normLine, term))) {
+        return line.length > 180 ? `${line.slice(0, 177)}...` : line;
+      }
+    }
+    return null;
+  };
+
+  interface RankedCandidate {
+    recommendation: RankedJobRecommendation;
+    strongProofCount: number;
+  }
+
+  const ranked: RankedCandidate[] = [];
 
   for (const job of jobs) {
     const experienceEligible = isExperienceEligible(
@@ -311,30 +395,82 @@ export function rankJobsForResume(
 
     for (const reqSkill of job.skills) {
       const searchTerms = getSkillSearchTerms(reqSkill);
-      let verifiedProof: string | null = null;
+      let verifiedMatch: VerifiedSkillMatch | null = null;
 
-      // 1. Check extracted skills whose proofLine is verified in the resume
-      for (const term of searchTerms) {
-        const direct = extractedSkillProofs.get(term);
-        if (direct && lineExistsInResume(direct, normalizedResume)) {
-          verifiedProof = direct;
-          break;
+      // 1. Prefer a verified line from Projects
+      const projLine = findProofInLines(searchTerms, projectProofLines);
+      if (projLine) {
+        verifiedMatch = { skill: reqSkill, proofLine: projLine, source: 'project' };
+      }
+
+      // 2. Next prefer a verified line from Experience
+      if (!verifiedMatch) {
+        const expLine = findProofInLines(searchTerms, experienceProofLines);
+        if (expLine) {
+          verifiedMatch = { skill: reqSkill, proofLine: expLine, source: 'experience' };
         }
       }
 
-      // 2. Fallback: scan scrubbed resume lines directly for an exact match
-      if (!verifiedProof) {
+      // 3. Check extracted skill proof if it is NOT a skills-list line
+      if (!verifiedMatch) {
         for (const term of searchTerms) {
-          const foundLine = findVerifiedLineForTerm(term, resumeLines);
-          if (foundLine && lineExistsInResume(foundLine, normalizedResume)) {
-            verifiedProof = foundLine;
+          const direct = extractedSkillProofs.get(term);
+          if (
+            direct &&
+            !SKILLS_LIST_LINE_REGEX.test(direct) &&
+            lineExistsInResume(direct, normalizedResume)
+          ) {
+            verifiedMatch = {
+              skill: reqSkill,
+              proofLine: direct,
+              source:
+                profile.experience.roles.length > 0 && profile.experience.years > 0
+                  ? 'experience'
+                  : 'project',
+            };
             break;
           }
         }
       }
 
-      if (verifiedProof) {
-        matchedSkills.push({ skill: reqSkill, proofLine: verifiedProof });
+      // 4. Scan non-skills resume lines directly
+      if (!verifiedMatch) {
+        const nonSkillLine = findProofInLines(searchTerms, nonSkillsResumeLines);
+        if (nonSkillLine && lineExistsInResume(nonSkillLine, normalizedResume)) {
+          verifiedMatch = {
+            skill: reqSkill,
+            proofLine: nonSkillLine,
+            source:
+              profile.experience.roles.length > 0 && profile.experience.years > 0
+                ? 'experience'
+                : 'project',
+          };
+        }
+      }
+
+      // 5. Fallback to skills-list line ONLY if no project or experience line exists
+      if (!verifiedMatch) {
+        for (const term of searchTerms) {
+          const direct = extractedSkillProofs.get(term);
+          if (direct && lineExistsInResume(direct, normalizedResume)) {
+            verifiedMatch = { skill: reqSkill, proofLine: direct, source: 'skills' };
+            break;
+          }
+        }
+      }
+
+      if (!verifiedMatch) {
+        for (const term of searchTerms) {
+          const foundLine = findVerifiedLineForTerm(term, resumeLines);
+          if (foundLine && lineExistsInResume(foundLine, normalizedResume)) {
+            verifiedMatch = { skill: reqSkill, proofLine: foundLine, source: 'skills' };
+            break;
+          }
+        }
+      }
+
+      if (verifiedMatch) {
+        matchedSkills.push(verifiedMatch);
       } else {
         missingSkills.push(reqSkill);
       }
@@ -350,41 +486,70 @@ export function rankJobsForResume(
       score = Math.max(0, Math.round(score * 0.6));
     }
 
-    const { highlightType, highlights } = buildHighlights(
-      profile,
-      matchedSkills.map((m) => m.skill)
-    );
+    // Hide "What to highlight" for jobs under 50
+    const { highlightType, highlights } =
+      score >= 50
+        ? buildHighlights(
+            profile,
+            matchedSkills.map((m) => m.skill)
+          )
+        : {
+            highlightType:
+              profile.experience.level !== 'fresher' && profile.experience.years > 0
+                ? ('experience' as const)
+                : ('projects' as const),
+            highlights: [],
+          };
+
+    const strongProofCount = matchedSkills.filter(
+      (m) => m.source === 'project' || m.source === 'experience'
+    ).length;
 
     ranked.push({
-      title: job.title,
-      company: job.company,
-      experienceText: job.experienceText || 'Not specified',
-      location: job.location || 'Not specified',
-      applyUrl: job.applyUrl,
-      score,
-      experienceEligible,
-      matchedSkills,
-      missingSkills,
-      highlightType,
-      highlights,
+      recommendation: {
+        title: job.title,
+        company: job.company,
+        experienceText: job.experienceText || 'Not specified',
+        location: job.location || 'Not specified',
+        applyUrl: job.applyUrl,
+        score,
+        experienceEligible,
+        matchedSkills,
+        missingSkills,
+        highlightType,
+        highlights,
+      },
+      strongProofCount,
     });
   }
 
-  // Prefer experience-eligible jobs first, then highest score, then most matched skills
-  const eligible = ranked.filter((j) => j.experienceEligible);
-  const pool = eligible.length >= topK ? eligible : ranked;
+  // Hide jobs scoring 0
+  const nonZero = ranked.filter((item) => item.recommendation.score > 0);
+  const eligible = nonZero.filter((item) => item.recommendation.experienceEligible);
+  const pool = eligible.length >= topK ? eligible : nonZero;
 
+  // Sort: experience-eligible first -> highest score -> more project/experience proof -> more matched skills
   pool.sort((a, b) => {
-    if (a.experienceEligible !== b.experienceEligible) {
-      return a.experienceEligible ? -1 : 1;
+    if (a.recommendation.experienceEligible !== b.recommendation.experienceEligible) {
+      return a.recommendation.experienceEligible ? -1 : 1;
     }
-    if (b.score !== a.score) return b.score - a.score;
-    return b.matchedSkills.length - a.matchedSkills.length;
+    if (b.recommendation.score !== a.recommendation.score) {
+      return b.recommendation.score - a.recommendation.score;
+    }
+    if (b.strongProofCount !== a.strongProofCount) {
+      return b.strongProofCount - a.strongProofCount;
+    }
+    return b.recommendation.matchedSkills.length - a.recommendation.matchedSkills.length;
   });
 
-  const recommendations = pool.slice(0, topK);
+  const recommendations = pool.slice(0, topK).map((item) => item.recommendation);
   const bestScore = recommendations.length > 0 ? recommendations[0].score : 0;
-  const aggregatedMissingSkills = recommendations.flatMap((j) => j.missingSkills);
+  const aggregatedMissingSkills = (
+    recommendations.length > 0
+      ? recommendations
+      : ranked.slice(0, topK).map((item) => item.recommendation)
+  ).flatMap((j) => j.missingSkills);
+
   const upskilling = buildUpskillingRecommendation(
     profile,
     bestScore,

@@ -1004,7 +1004,7 @@ export default function App() {
                                   </div>
                                 )}
 
-                                {job.highlights.length > 0 && (
+                                {job.score >= 50 && job.highlights.length > 0 && (
                                   <div className="mt-2">
                                     <p className="font-medium text-[#3B4A54]">
                                       What to highlight (
