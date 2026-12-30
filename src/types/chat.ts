@@ -60,9 +60,12 @@ export interface RankedJobRecommendation {
 
 export interface UpskillingRecommendation {
   reason: string;
-  courseName: string;
+  courseName: string | null;
+  coveredSkills?: string[];
   details: string;
-  page: number;
+  page: number | null;
+  suggestedSkills?: string[];
+  suggestedProjects?: string[];
 }
 
 export interface ResumeSummary {

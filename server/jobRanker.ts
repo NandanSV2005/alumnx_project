@@ -1,5 +1,5 @@
 import { normalizeForMatch } from './gemini.js';
-import { KNOWLEDGE_BASE } from './knowledge.js';
+import { KNOWLEDGE_BASE, KNOWLEDGE_CHUNKS } from './knowledge.js';
 import type { ParsedJob } from './mcpJobs.js';
 import {
   findVerifiedLineForTerm,
@@ -29,9 +29,12 @@ export interface RankedJobRecommendation {
 
 export interface UpskillingRecommendation {
   reason: string;
-  courseName: string;
+  courseName: string | null;
+  coveredSkills: string[];
   details: string;
-  page: number;
+  page: number | null;
+  suggestedSkills: string[];
+  suggestedProjects: string[];
 }
 
 const SKILL_ALIASES: Record<string, string[]> = {
@@ -136,67 +139,142 @@ function buildHighlights(
   };
 }
 
+const ACCELERATOR_CHUNK_IDS = new Set([
+  'programs-fees-and-schedule',
+  'curriculum-weeks-1-to-3',
+  'curriculum-weeks-4-to-6',
+  'accelerator-outcomes-and-plans',
+]);
+
+const MENTORSHIP_CHUNK_IDS = new Set(['personalised-ai-mentorship']);
+
+const NORMALIZED_ACCELERATOR_CURRICULUM = normalizeForMatch(
+  KNOWLEDGE_CHUNKS.filter((c) => ACCELERATOR_CHUNK_IDS.has(c.id))
+    .map((c) => c.content)
+    .join('\n')
+);
+
+const NORMALIZED_MENTORSHIP_CURRICULUM = normalizeForMatch(
+  KNOWLEDGE_CHUNKS.filter((c) => MENTORSHIP_CHUNK_IDS.has(c.id))
+    .map((c) => c.content)
+    .join('\n')
+);
+
+function containsWholeTerm(haystack: string, term: string): boolean {
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(haystack);
+}
+
+function findCoveredMissingSkills(
+  missingSkills: string[],
+  curriculumText: string
+): string[] {
+  const covered: string[] = [];
+  const seen = new Set<string>();
+
+  for (const skill of missingSkills) {
+    const norm = normalizeForMatch(skill);
+    if (!norm || seen.has(norm)) continue;
+    const terms = getSkillSearchTerms(skill);
+    if (terms.some((t) => t.length >= 2 && containsWholeTerm(curriculumText, t))) {
+      seen.add(norm);
+      covered.push(skill);
+    }
+  }
+
+  return covered;
+}
+
+function buildSelfStudyProjects(skills: string[]): string[] {
+  if (skills.length === 0) {
+    return [
+      'Build and deploy a focused portfolio project solving a real workflow problem with a clear README and evaluation.',
+    ];
+  }
+  const primary = skills.slice(0, 2).join(' and ');
+  const projects = [
+    `Build and deploy a small end-to-end project focused on ${primary}, with a clean README explaining design trade-offs.`,
+  ];
+  if (skills.length >= 2) {
+    projects.push(
+      `Create a focused evaluation or automation mini-app using ${skills[1]} (plus ${skills[2] ?? skills[0]}) and publish a live demo link.`
+    );
+  }
+  return projects;
+}
+
 export function buildUpskillingRecommendation(
   profile: ResumeProfile,
-  bestScore: number
+  bestScore: number,
+  missingSkills: string[] = []
 ): UpskillingRecommendation | null {
   if (bestScore >= 50) return null;
 
+  const uniqueMissing: string[] = [];
+  const seenMissing = new Set<string>();
+  for (const skill of missingSkills) {
+    const trimmed = skill.trim();
+    const norm = normalizeForMatch(trimmed);
+    if (trimmed && !seenMissing.has(norm)) {
+      seenMissing.add(norm);
+      uniqueMissing.push(trimmed);
+    }
+  }
+
+  const topMissing = uniqueMissing.slice(0, 4);
   const normalizedKb = normalizeForMatch(KNOWLEDGE_BASE);
+  const years = profile.experience.years;
+  const isFresher = years < 1 || profile.experience.level === 'fresher';
+  const isAcceleratorRange = !isFresher && years >= 1 && years <= 8;
+  const isSenior = !isFresher && (years > 8 || profile.experience.level === 'senior');
 
-  // Pick a course explicitly listed in KNOWLEDGE_BASE based on candidate experience
-  const candidates: Array<{ courseName: string; details: string; page: number }> =
-    profile.experience.level === 'senior'
-      ? [
-          {
-            courseName: 'Personalised AI Mentorship',
-            details:
-              'One-on-one AI guidance for senior professionals (₹1,25,000, limited to 5 leaders per cohort, 6 months priority support).',
-            page: 7,
-          },
-          {
-            courseName: 'AI FDE Accelerator',
-            details:
-              'Live 6-week hands-on program covering LLM APIs, agents, RAG, MCP, evaluation, security, and deployment (₹20,060 incl. GST Standard / ₹25,000 incl. GST with Placement Support).',
-            page: 5,
-          },
-        ]
-      : profile.experience.years >= 1
-        ? [
-            {
-              courseName: 'AI FDE Accelerator',
-              details:
-                'Live 6-week hands-on program for engineers (1–8 years experience) covering LLM APIs, agents, RAG, MCP, evaluation, security, and deployment (₹20,060 incl. GST Standard / ₹25,000 incl. GST with Placement Support).',
-              page: 5,
-            },
-          ]
-        : [
-            {
-              courseName: 'FDE Talent Hunt',
-              details:
-                'Free, solo 1-week AI agent challenge to build a portfolio project and compete for a paid 2-month FDE internship or personal referral.',
-              page: 16,
-            },
-            {
-              courseName: 'AI FDE Accelerator',
-              details:
-                'Live 6-week hands-on program covering LLM APIs, agents, RAG, MCP, evaluation, security, and deployment.',
-              page: 5,
-            },
-          ];
-
-  for (const cand of candidates) {
-    if (normalizedKb.includes(normalizeForMatch(cand.courseName))) {
+  // 1. AI FDE Accelerator: ONLY for 1 to 8 years of experience AND only if its KB curriculum covers >= 1 missing skill
+  if (isAcceleratorRange && normalizedKb.includes(normalizeForMatch('AI FDE Accelerator'))) {
+    const covered = findCoveredMissingSkills(uniqueMissing, NORMALIZED_ACCELERATOR_CURRICULUM);
+    if (covered.length > 0) {
       return {
-        reason: `Your best job match score is ${bestScore}% (below 50%). Upskilling in the missing skills can significantly improve your match rate.`,
-        courseName: cand.courseName,
-        details: cand.details,
-        page: cand.page,
+        reason: `Your best job match score is ${bestScore}% (below 50%). The AI FDE Accelerator curriculum covers ${covered.join(', ')}.`,
+        courseName: 'AI FDE Accelerator',
+        coveredSkills: covered,
+        details: `Live 6-week hands-on program for engineers with 1 to 8 years of experience covering ${covered.join(', ')} (₹20,060 incl. GST Standard / ₹25,000 incl. GST with Placement Support).`,
+        page: 5,
+        suggestedSkills: topMissing,
+        suggestedProjects: [],
       };
     }
   }
 
-  return null;
+  // 2. Personalised AI Mentorship: ONLY for senior professionals AND only if its KB curriculum covers >= 1 missing skill
+  if (isSenior && normalizedKb.includes(normalizeForMatch('Personalised AI Mentorship'))) {
+    const covered = findCoveredMissingSkills(uniqueMissing, NORMALIZED_MENTORSHIP_CURRICULUM);
+    if (covered.length > 0) {
+      return {
+        reason: `Your best job match score is ${bestScore}% (below 50%). Personalised AI Mentorship covers ${covered.join(', ')}.`,
+        courseName: 'Personalised AI Mentorship',
+        coveredSkills: covered,
+        details: `One-on-one AI guidance for senior professionals covering ${covered.join(', ')} (₹1,25,000, limited to 5 leaders per cohort, 6 months priority support).`,
+        page: 7,
+        suggestedSkills: topMissing,
+        suggestedProjects: [],
+      };
+    }
+  }
+
+  // 3. Otherwise (including freshers, or when no Alumnx program covers the missing skills):
+  //    suggest missing skills and 1-2 small projects, with NO Alumnx course (never suggest FDE Talent Hunt as a course).
+  const suggestedProjects = buildSelfStudyProjects(topMissing);
+  const skillsLabel =
+    topMissing.length > 0 ? topMissing.join(', ') : 'the key role requirements';
+
+  return {
+    reason: `Your best job match score is ${bestScore}% (below 50%). Focus on building practical proof in ${skillsLabel}.`,
+    courseName: null,
+    coveredSkills: [],
+    details: `Practice ${skillsLabel} through 1–2 small deployed projects you can show and explain.`,
+    page: null,
+    suggestedSkills: topMissing,
+    suggestedProjects,
+  };
 }
 
 export function rankJobsForResume(
@@ -306,7 +384,12 @@ export function rankJobsForResume(
 
   const recommendations = pool.slice(0, topK);
   const bestScore = recommendations.length > 0 ? recommendations[0].score : 0;
-  const upskilling = buildUpskillingRecommendation(profile, bestScore);
+  const aggregatedMissingSkills = recommendations.flatMap((j) => j.missingSkills);
+  const upskilling = buildUpskillingRecommendation(
+    profile,
+    bestScore,
+    aggregatedMissingSkills
+  );
 
   return { recommendations, upskilling };
 }

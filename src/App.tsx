@@ -1043,15 +1043,30 @@ export default function App() {
                           <div className="mt-2.5 rounded-lg border border-amber-300/80 bg-amber-50 p-3 text-xs text-amber-950">
                             <div className="flex items-center gap-1.5 font-semibold text-amber-900">
                               <GraduationCap className="h-4 w-4 shrink-0" />
-                              <span>Upskilling Suggestion: {msg.upskilling.courseName}</span>
+                              <span>
+                                {msg.upskilling.courseName
+                                  ? `Upskilling Suggestion: ${msg.upskilling.courseName}`
+                                  : 'Upskilling Suggestion'}
+                              </span>
                             </div>
                             <p className="mt-1 text-amber-900/90">{msg.upskilling.reason}</p>
                             <p className="mt-1 text-amber-950">
-                              {msg.upskilling.details}{' '}
-                              <span className="font-medium text-amber-800">
-                                (Page {msg.upskilling.page})
-                              </span>
+                              {msg.upskilling.details}
+                              {msg.upskilling.page !== null && (
+                                <span className="font-medium text-amber-800">
+                                  {' '}
+                                  (Page {msg.upskilling.page})
+                                </span>
+                              )}
                             </p>
+                            {msg.upskilling.suggestedProjects &&
+                              msg.upskilling.suggestedProjects.length > 0 && (
+                                <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-amber-950">
+                                  {msg.upskilling.suggestedProjects.map((proj, pIdx) => (
+                                    <li key={`${msg.id}-upskill-proj-${pIdx}`}>{proj}</li>
+                                  ))}
+                                </ul>
+                              )}
                           </div>
                         )}
 
