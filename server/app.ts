@@ -2,6 +2,15 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import {
+  AdminError,
+  checkAdminLoginRateLimit,
+  createAdminToken,
+  getAdminDashboardData,
+  recordAdminLoginAttempt,
+  verifyAdminPassword,
+  verifyAdminTokenFromRequest,
+} from './admin.js';
+import {
   checkAndConsumeRateLimit,
   createUserChat,
   deleteUserChat,
@@ -12,9 +21,12 @@ import {
   recordFailedCallUsage,
   saveBotMessage,
   saveJobRecommendationMessage,
+  saveMessageFeedback,
   saveResumeProfileSummary,
   saveResumeUploadMessage,
   saveUserMessage,
+  updatePreviousBotReactionSentiment,
+  type FeedbackValue,
   type ResumeSummary,
 } from './chatStore.js';
 import {
@@ -189,6 +201,9 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res: Respon
 
     // Run router + BM25 + grounded answer
     const result = await answerFromKnowledgeBase(message, serverHistory);
+
+    // Record user's reaction sentiment from the router call on the previous bot reply (no extra Gemini call)
+    await updatePreviousBotReactionSentiment(uid, chatId, result.router.sentiment);
 
     // Save the bot message and update persisted chat totals
     const { message: botMessage, chat } = await saveBotMessage(
@@ -416,5 +431,88 @@ app.post(
     }
   }
 );
+
+app.post(
+  '/api/chats/:chatId/messages/:messageId/feedback',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const chatId = String(req.params.chatId ?? '').trim();
+    const messageId = String(req.params.messageId ?? '').trim();
+    const rawFeedback = req.body?.feedback;
+
+    if (
+      rawFeedback !== 'happy' &&
+      rawFeedback !== 'neutral' &&
+      rawFeedback !== 'not_happy'
+    ) {
+      res
+        .status(400)
+        .json({ error: 'Feedback must be one of: happy, neutral, not_happy.' });
+      return;
+    }
+
+    try {
+      const saved = await saveMessageFeedback(
+        req.user!.uid,
+        chatId,
+        messageId,
+        rawFeedback as FeedbackValue
+      );
+      if (!saved) {
+        res.status(404).json({ error: 'Bot message not found.' });
+        return;
+      }
+      res.json(saved);
+    } catch {
+      res.status(500).json({ error: 'Failed to save feedback.' });
+    }
+  }
+);
+
+app.post('/api/admin/login', async (req: Request, res: Response) => {
+  try {
+    const rate = await checkAdminLoginRateLimit(req);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Too many failed login attempts. Please wait ${rate.retryAfterSeconds}s and try again.`,
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password || !verifyAdminPassword(password)) {
+      await recordAdminLoginAttempt(req, false);
+      res.status(401).json({ error: 'Invalid admin password.' });
+      return;
+    }
+
+    await recordAdminLoginAttempt(req, true);
+    const token = createAdminToken();
+    res.json({ token });
+  } catch (err) {
+    if (err instanceof AdminError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to sign in to admin dashboard.' });
+  }
+});
+
+app.get('/api/admin/dashboard', async (req: Request, res: Response) => {
+  try {
+    verifyAdminTokenFromRequest(req);
+    const data = await getAdminDashboardData();
+    res.json(data);
+  } catch (err) {
+    if (err instanceof AdminError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.indexUrl ? { indexUrl: err.indexUrl } : {}),
+      });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to load admin dashboard.' });
+  }
+});
 
 export default app;

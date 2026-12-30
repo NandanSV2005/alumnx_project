@@ -205,6 +205,73 @@ const SOFTWARE_ROLE_REGEX =
 const SKILLS_LIST_LINE_REGEX =
   /^\s*(technical\s+skills|core\s+skills|key\s+skills|skills|technologies|tech\s+stack|tools)\s*[:\-]/i;
 
+const PROJECT_HEADING_REGEX =
+  /^\s*(personal\s+projects|academic\s+projects|key\s+projects|selected\s+projects|notable\s+projects|projects)\s*[:\-]?\s*$/i;
+
+const EXPERIENCE_HEADING_REGEX =
+  /^\s*(work\s+experience|professional\s+experience|relevant\s+experience|employment\s+history|employment|internships?|experience)\s*[:\-]?\s*$/i;
+
+const SKILLS_HEADING_REGEX =
+  /^\s*(technical\s+skills|core\s+skills|key\s+skills|skills|technologies|tech\s+stack|tools)\s*[:\-]?\s*$/i;
+
+const OTHER_HEADING_REGEX =
+  /^\s*(education|certifications?|achievements?|awards?|publications?|summary|profile|objective|languages|interests|hobbies|references)\s*[:\-]?\s*$/i;
+
+function partitionResumeLines(resumeLines: string[]): {
+  projectSectionLines: string[];
+  experienceSectionLines: string[];
+  skillsSectionLines: string[];
+  otherLines: string[];
+} {
+  const projectSectionLines: string[] = [];
+  const experienceSectionLines: string[] = [];
+  const skillsSectionLines: string[] = [];
+  const otherLines: string[] = [];
+
+  let currentSection: 'none' | 'projects' | 'experience' | 'skills' | 'other' = 'none';
+
+  for (const line of resumeLines) {
+    if (PROJECT_HEADING_REGEX.test(line)) {
+      currentSection = 'projects';
+      continue;
+    }
+    if (EXPERIENCE_HEADING_REGEX.test(line)) {
+      currentSection = 'experience';
+      continue;
+    }
+    if (SKILLS_HEADING_REGEX.test(line)) {
+      currentSection = 'skills';
+      continue;
+    }
+    if (OTHER_HEADING_REGEX.test(line)) {
+      currentSection = 'other';
+      continue;
+    }
+
+    if (SKILLS_LIST_LINE_REGEX.test(line)) {
+      skillsSectionLines.push(line);
+      continue;
+    }
+
+    if (currentSection === 'projects') {
+      projectSectionLines.push(line);
+    } else if (currentSection === 'experience') {
+      experienceSectionLines.push(line);
+    } else if (currentSection === 'skills') {
+      skillsSectionLines.push(line);
+    } else {
+      otherLines.push(line);
+    }
+  }
+
+  return {
+    projectSectionLines,
+    experienceSectionLines,
+    skillsSectionLines,
+    otherLines,
+  };
+}
+
 export function hasProgrammingOrSoftwareBackground(profile: ResumeProfile): boolean {
   const hasCodingSkill = profile.skills.some((s) => {
     const terms = getSkillSearchTerms(s.name);
@@ -343,16 +410,43 @@ export function rankJobsForResume(
 } {
   const normalizedResume = normalizeForMatch(scrubbedResumeText);
   const resumeLines = getResumeLines(scrubbedResumeText);
+  const {
+    projectSectionLines,
+    experienceSectionLines,
+    skillsSectionLines,
+    otherLines,
+  } = partitionResumeLines(resumeLines);
 
-  // Separate verified project/experience proof lines from skills-list lines
-  const projectProofLines = profile.projects
-    .map((p) => p.proofLine)
-    .filter((line) => lineExistsInResume(line, normalizedResume));
-  const experienceProofLines = profile.experience.roles
-    .map((r) => r.proofLine)
-    .filter((line) => lineExistsInResume(line, normalizedResume));
-  const nonSkillsResumeLines = resumeLines.filter(
-    (line) => !SKILLS_LIST_LINE_REGEX.test(line)
+  // Collect ALL project lines (every line in the Projects section + verified project proofLines)
+  const dedupeLines = (lines: string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const l of lines) {
+      const key = normalizeForMatch(l);
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        out.push(l);
+      }
+    }
+    return out;
+  };
+
+  const projectProofLines = dedupeLines([
+    ...projectSectionLines,
+    ...profile.projects
+      .map((p) => p.proofLine)
+      .filter((line) => !SKILLS_LIST_LINE_REGEX.test(line) && lineExistsInResume(line, normalizedResume)),
+  ]);
+
+  const experienceProofLines = dedupeLines([
+    ...experienceSectionLines,
+    ...profile.experience.roles
+      .map((r) => r.proofLine)
+      .filter((line) => !SKILLS_LIST_LINE_REGEX.test(line) && lineExistsInResume(line, normalizedResume)),
+  ]);
+
+  const nonSkillsResumeLines = dedupeLines(
+    otherLines.filter((line) => !SKILLS_LIST_LINE_REGEX.test(line))
   );
 
   // Map normalized extracted skill names -> verified proof lines
@@ -375,6 +469,8 @@ export function rankJobsForResume(
     }
     return null;
   };
+
+  const skillsOnlyFallbackLines = dedupeLines(skillsSectionLines);
 
   interface RankedCandidate {
     recommendation: RankedJobRecommendation;
@@ -449,6 +545,13 @@ export function rankJobsForResume(
       }
 
       // 5. Fallback to skills-list line ONLY if no project or experience line exists
+      if (!verifiedMatch) {
+        const skillsLine = findProofInLines(searchTerms, skillsOnlyFallbackLines);
+        if (skillsLine && lineExistsInResume(skillsLine, normalizedResume)) {
+          verifiedMatch = { skill: reqSkill, proofLine: skillsLine, source: 'skills' };
+        }
+      }
+
       if (!verifiedMatch) {
         for (const term of searchTerms) {
           const direct = extractedSkillProofs.get(term);

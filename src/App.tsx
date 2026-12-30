@@ -38,9 +38,11 @@ import type {
   ChatMessage,
   ChatSummary,
   ConversationTotals,
+  FeedbackValue,
   FileAttachment,
   RankedJobRecommendation,
   ResumeSummary,
+  SentimentSource,
   SourceCitation,
   TokenUsage,
   UpskillingRecommendation,
@@ -113,6 +115,9 @@ interface StoredMessageDto {
   intent?: string;
   questionType?: string;
   sentiment?: string;
+  humanFeedback?: FeedbackValue;
+  aiReactionSentiment?: FeedbackValue;
+  aiQuestionSentiment?: FeedbackValue;
   resumeSummary?: ResumeSummary;
   jobRecommendations?: RankedJobRecommendation[];
   upskilling?: UpskillingRecommendation | null;
@@ -126,6 +131,9 @@ interface ChatApiResponse {
   answer?: string;
   found?: boolean;
   sources?: SourceCitation[];
+  router?: {
+    sentiment?: string;
+  };
   stages?: TokenUsage[];
   usage?: TokenUsage;
   totals?: ConversationTotals;
@@ -133,6 +141,52 @@ interface ChatApiResponse {
   jobRecommendations?: RankedJobRecommendation[];
   upskilling?: UpskillingRecommendation | null;
   error?: string;
+}
+
+function mapRawSentiment(raw?: string): FeedbackValue | null {
+  if (!raw) return null;
+  const lower = raw.toLowerCase().trim();
+  if (lower === 'positive' || lower === 'happy') return 'happy';
+  if (lower === 'neutral') return 'neutral';
+  if (lower === 'negative' || lower === 'not_happy') return 'not_happy';
+  return null;
+}
+
+function resolveSentimentDisplay(msg: ChatMessage): {
+  value: FeedbackValue | 'not_evaluated';
+  label: string;
+  source: SentimentSource;
+} {
+  const toLabel = (v: FeedbackValue): string =>
+    v === 'happy' ? 'Happy' : v === 'neutral' ? 'Neutral' : 'Not happy';
+
+  if (msg.humanFeedback) {
+    return {
+      value: msg.humanFeedback,
+      label: toLabel(msg.humanFeedback),
+      source: 'Human provided',
+    };
+  }
+  if (msg.aiReactionSentiment) {
+    return {
+      value: msg.aiReactionSentiment,
+      label: toLabel(msg.aiReactionSentiment),
+      source: 'AI evaluated',
+    };
+  }
+  const qSent = msg.aiQuestionSentiment ?? mapRawSentiment(msg.sentiment);
+  if (qSent) {
+    return {
+      value: qSent,
+      label: toLabel(qSent),
+      source: 'AI evaluated',
+    };
+  }
+  return {
+    value: 'not_evaluated',
+    label: 'Not evaluated',
+    source: 'Not evaluated',
+  };
 }
 
 function dtoToMessage(dto: StoredMessageDto): ChatMessage {
@@ -150,6 +204,9 @@ function dtoToMessage(dto: StoredMessageDto): ChatMessage {
     intent: dto.intent,
     questionType: dto.questionType,
     sentiment: dto.sentiment,
+    humanFeedback: dto.humanFeedback,
+    aiReactionSentiment: dto.aiReactionSentiment,
+    aiQuestionSentiment: dto.aiQuestionSentiment,
     resumeSummary: dto.resumeSummary,
     jobRecommendations: dto.jobRecommendations,
     upskilling: dto.upskilling,
@@ -423,6 +480,33 @@ export default function App() {
     }));
   }
 
+  async function handleFeedback(messageId: string, feedback: FeedbackValue) {
+    if (!activeChatId) return;
+    setError(null);
+
+    // Optimistic update
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, humanFeedback: feedback } : m))
+    );
+
+    try {
+      const response = await authedFetch(
+        `/api/chats/${encodeURIComponent(activeChatId)}/messages/${encodeURIComponent(messageId)}/feedback`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ feedback }),
+        }
+      );
+      if (!response.ok) {
+        const data = (await response.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(data?.error || 'Failed to save feedback.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save feedback.';
+      setError(msg);
+    }
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = input.trim();
@@ -491,12 +575,28 @@ export default function App() {
             timestamp: formatTime(new Date()),
           };
 
+      const reactionSentiment = mapRawSentiment(data.router?.sentiment);
+
       setMessages((prev) => {
         const replaced = data.userMessage
           ? prev.map((m) =>
               m.id === optimisticUserId ? dtoToMessage(data.userMessage!) : m
             )
           : prev;
+
+        // Reflect next-message AI reaction sentiment on the previous bot reply immediately
+        if (reactionSentiment) {
+          for (let i = replaced.length - 1; i >= 0; i--) {
+            if (replaced[i].sender === 'bot') {
+              replaced[i] = {
+                ...replaced[i],
+                aiReactionSentiment: reactionSentiment,
+              };
+              break;
+            }
+          }
+        }
+
         return [...replaced, botMessage];
       });
     } catch (err) {
@@ -600,12 +700,28 @@ export default function App() {
 
       const botMessage = dtoToMessage(data.botMessage);
 
+      const reactionSentiment = mapRawSentiment(data.router?.sentiment);
+
       setMessages((prev) => {
         const replaced = data.userMessage
           ? prev.map((m) =>
               m.id === optimisticUserId ? dtoToMessage(data.userMessage!) : m
             )
           : prev;
+
+        // Reflect next-message AI reaction sentiment on the previous bot reply immediately
+        if (reactionSentiment) {
+          for (let i = replaced.length - 1; i >= 0; i--) {
+            if (replaced[i].sender === 'bot') {
+              replaced[i] = {
+                ...replaced[i],
+                aiReactionSentiment: reactionSentiment,
+              };
+              break;
+            }
+          }
+        }
+
         return [...replaced, botMessage];
       });
     } catch (err) {
@@ -1115,6 +1231,45 @@ export default function App() {
                           </div>
                         )}
                       </div>
+
+                      {!isUser && activeChatId && (
+                        <div className="mt-1.5 flex max-w-[85%] flex-wrap items-center gap-1.5 px-1 text-[11px] sm:max-w-[75%]">
+                          {(
+                            [
+                              { value: 'happy', label: 'Happy' },
+                              { value: 'neutral', label: 'Neutral' },
+                              { value: 'not_happy', label: 'Not happy' },
+                            ] as const
+                          ).map((opt) => {
+                            const selected = msg.humanFeedback === opt.value;
+                            return (
+                              <button
+                                key={`${msg.id}-fb-${opt.value}`}
+                                type="button"
+                                onClick={() => void handleFeedback(msg.id, opt.value)}
+                                aria-pressed={selected}
+                                className={`rounded-full border px-2 py-0.5 transition-colors ${
+                                  selected
+                                    ? 'border-[#008069] bg-[#008069] font-medium text-white'
+                                    : 'border-black/15 bg-white/80 text-[#3B4A54] hover:bg-white'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                          {(() => {
+                            const s = resolveSentimentDisplay(msg);
+                            return (
+                              <span className="ml-1 text-[11px] text-[#667781]">
+                                {s.value === 'not_evaluated'
+                                  ? 'Not evaluated'
+                                  : `${s.label} · ${s.source}`}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                      )}
 
                       {!isUser && (msg.stages?.length || msg.usage) && (
                         <div className="mt-1 max-w-[85%] space-y-0.5 px-1 text-[11px] text-[#54656F] tabular-nums sm:max-w-[75%]">

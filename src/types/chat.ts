@@ -76,6 +76,9 @@ export interface ResumeSummary {
   topSkills: string[];
 }
 
+export type FeedbackValue = 'happy' | 'neutral' | 'not_happy';
+export type SentimentSource = 'Human provided' | 'AI evaluated' | 'Not evaluated';
+
 export interface ChatMessage {
   id: string;
   sender: MessageSender;
@@ -90,6 +93,9 @@ export interface ChatMessage {
   intent?: string;
   questionType?: string;
   sentiment?: string;
+  humanFeedback?: FeedbackValue;
+  aiReactionSentiment?: FeedbackValue;
+  aiQuestionSentiment?: FeedbackValue;
   resumeSummary?: ResumeSummary;
   jobRecommendations?: RankedJobRecommendation[];
   upskilling?: UpskillingRecommendation | null;

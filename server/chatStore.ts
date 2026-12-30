@@ -47,6 +47,18 @@ export interface ResumeSummary {
   topSkills: string[];
 }
 
+export type FeedbackValue = 'happy' | 'neutral' | 'not_happy';
+export type SentimentSource = 'Human provided' | 'AI evaluated' | 'Not evaluated';
+
+export function mapRouterSentiment(raw?: string): FeedbackValue | null {
+  if (!raw) return null;
+  const lower = raw.toLowerCase().trim();
+  if (lower === 'positive' || lower === 'happy') return 'happy';
+  if (lower === 'neutral') return 'neutral';
+  if (lower === 'negative' || lower === 'not_happy') return 'not_happy';
+  return null;
+}
+
 export interface StoredMessage {
   id: string;
   sender: 'user' | 'bot';
@@ -60,6 +72,10 @@ export interface StoredMessage {
   intent?: string;
   questionType?: string;
   sentiment?: string;
+  humanFeedback?: FeedbackValue;
+  humanFeedbackAt?: number;
+  aiReactionSentiment?: FeedbackValue;
+  aiQuestionSentiment?: FeedbackValue;
   resumeSummary?: ResumeSummary;
   jobRecommendations?: RankedJobRecommendation[];
   upskilling?: UpskillingRecommendation | null;
@@ -247,6 +263,24 @@ export async function getUserChatWithMessages(
       ...(typeof m.intent === 'string' ? { intent: m.intent } : {}),
       ...(typeof m.questionType === 'string' ? { questionType: m.questionType } : {}),
       ...(typeof m.sentiment === 'string' ? { sentiment: m.sentiment } : {}),
+      ...(m.humanFeedback === 'happy' ||
+      m.humanFeedback === 'neutral' ||
+      m.humanFeedback === 'not_happy'
+        ? { humanFeedback: m.humanFeedback as FeedbackValue }
+        : {}),
+      ...(typeof m.humanFeedbackAt === 'number'
+        ? { humanFeedbackAt: m.humanFeedbackAt }
+        : {}),
+      ...(m.aiReactionSentiment === 'happy' ||
+      m.aiReactionSentiment === 'neutral' ||
+      m.aiReactionSentiment === 'not_happy'
+        ? { aiReactionSentiment: m.aiReactionSentiment as FeedbackValue }
+        : {}),
+      ...(m.aiQuestionSentiment === 'happy' ||
+      m.aiQuestionSentiment === 'neutral' ||
+      m.aiQuestionSentiment === 'not_happy'
+        ? { aiQuestionSentiment: m.aiQuestionSentiment as FeedbackValue }
+        : {}),
       ...(m.attachment && typeof m.attachment === 'object'
         ? { attachment: m.attachment as StoredAttachment }
         : {}),
@@ -400,6 +434,8 @@ export async function saveBotMessage(
   const cRef = chatDocRef(uid, chatId);
   const db = getAdminDb();
 
+  const aiQuestionSentiment = mapRouterSentiment(result.router.sentiment);
+
   const storedMessage: StoredMessage = {
     id: msgRef.id,
     sender: 'bot',
@@ -412,6 +448,7 @@ export async function saveBotMessage(
     intent: result.router.intent,
     questionType: result.router.questionType,
     sentiment: result.router.sentiment,
+    ...(aiQuestionSentiment ? { aiQuestionSentiment } : {}),
   };
 
   let updatedChat: ChatSummary = {
@@ -440,6 +477,7 @@ export async function saveBotMessage(
       intent: result.router.intent,
       questionType: result.router.questionType,
       sentiment: result.router.sentiment,
+      ...(aiQuestionSentiment ? { aiQuestionSentiment } : {}),
     });
 
     tx.set(
@@ -642,4 +680,60 @@ export async function saveJobRecommendationMessage(
   });
 
   return { message: storedMessage, chat: updatedChat };
+}
+
+export async function updatePreviousBotReactionSentiment(
+  uid: string,
+  chatId: string,
+  rawRouterSentiment: string
+): Promise<void> {
+  const mapped = mapRouterSentiment(rawRouterSentiment);
+  if (!mapped) return;
+
+  const snap = await chatMessagesCollection(uid, chatId)
+    .orderBy('createdAt', 'desc')
+    .limit(5)
+    .get();
+
+  for (const doc of snap.docs) {
+    const data = doc.data();
+    if (data.sender === 'bot') {
+      await doc.ref.set(
+        {
+          aiReactionSentiment: mapped,
+        },
+        { merge: true }
+      );
+      return;
+    }
+  }
+}
+
+export async function saveMessageFeedback(
+  uid: string,
+  chatId: string,
+  messageId: string,
+  feedback: FeedbackValue
+): Promise<{ ok: boolean; humanFeedback: FeedbackValue; humanFeedbackAt: number } | null> {
+  const msgRef = chatMessagesCollection(uid, chatId).doc(messageId);
+  const snap = await msgRef.get();
+  if (!snap.exists) return null;
+
+  const data = snap.data();
+  if (data?.sender !== 'bot') return null;
+
+  const now = Date.now();
+  await msgRef.set(
+    {
+      humanFeedback: feedback,
+      humanFeedbackAt: now,
+    },
+    { merge: true }
+  );
+
+  return {
+    ok: true,
+    humanFeedback: feedback,
+    humanFeedbackAt: now,
+  };
 }

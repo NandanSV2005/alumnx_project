@@ -287,4 +287,77 @@ function makeProfile(
   assert.equal(upskilling, null);
 }
 
+// 6. Multi-line Projects & Experience proof search:
+//    Even when Gemini's project proofLine is only the title line, FastAPI, React, and TypeScript
+//    in a project bullet line must be used as proof instead of the Skills list!
+{
+  const resume = [
+    'Kiran Dev',
+    'Experience',
+    'Software Intern at BuildFast (2025)',
+    '- Built REST endpoints with FastAPI and PostgreSQL for customer onboarding.',
+    'Projects',
+    'Alumnx Helper App',
+    '- Developed an interactive chat UI using React and TypeScript with Tailwind CSS.',
+    'Technical Skills',
+    'Skills: FastAPI, React, TypeScript, Docker',
+  ].join('\n');
+
+  const profile: ResumeProfile = {
+    skills: [
+      { name: 'FastAPI', proofLine: 'Skills: FastAPI, React, TypeScript, Docker' },
+      { name: 'React', proofLine: 'Skills: FastAPI, React, TypeScript, Docker' },
+      { name: 'TypeScript', proofLine: 'Skills: FastAPI, React, TypeScript, Docker' },
+      { name: 'Docker', proofLine: 'Skills: FastAPI, React, TypeScript, Docker' },
+    ],
+    experience: {
+      level: 'fresher',
+      years: 0,
+      roles: [
+        {
+          title: 'Software Intern',
+          company: 'BuildFast',
+          duration: '2025',
+          proofLine: 'Software Intern at BuildFast (2025)',
+        },
+      ],
+    },
+    projects: [
+      {
+        name: 'Alumnx Helper App',
+        summary: 'Interactive chat UI',
+        skills: ['React', 'TypeScript'],
+        proofLine: 'Alumnx Helper App',
+      },
+    ],
+  };
+
+  const jobs: ParsedJob[] = [
+    {
+      title: 'Full Stack AI Developer',
+      company: 'Alumnx Partner',
+      experienceText: 'Fresher',
+      minYears: 0,
+      maxYears: 1,
+      location: 'Hyderabad',
+      skills: ['FastAPI', 'React', 'TypeScript', 'Docker'],
+      applyUrl: 'https://alumnx.com/jobs/fs1',
+    },
+  ];
+
+  const { recommendations } = rankJobsForResume(jobs, profile, resume, 5);
+  assert.equal(recommendations.length, 1);
+  const matches = recommendations[0].matchedSkills;
+
+  const fastApi = matches.find((m) => m.skill === 'FastAPI');
+  const react = matches.find((m) => m.skill === 'React');
+  const ts = matches.find((m) => m.skill === 'TypeScript');
+  const docker = matches.find((m) => m.skill === 'Docker');
+
+  assert.ok(fastApi && fastApi.source === 'experience' && fastApi.proofLine.includes('REST endpoints'));
+  assert.ok(react && react.source === 'project' && react.proofLine.includes('interactive chat UI'));
+  assert.ok(ts && ts.source === 'project' && ts.proofLine.includes('interactive chat UI'));
+  assert.ok(docker && docker.source === 'skills' && docker.proofLine.includes('Skills:'));
+}
+
 console.log('ALL_JOB_RANKER_TESTS_PASSED');
