@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { GoogleGenAI, Type } from '@google/genai';
 import { searchChunksBM25 } from './bm25.js';
 import { KNOWLEDGE_BASE, type KnowledgeChunk } from './knowledge.js';
@@ -47,6 +48,12 @@ export interface RouterResult {
   retrievedChunkIds: string[];
 }
 
+export interface AnswerTimings {
+  routerMs: number;
+  searchMs: number;
+  answerMs: number;
+}
+
 export interface ChatAnswerResult {
   answer: string;
   found: boolean;
@@ -54,6 +61,7 @@ export interface ChatAnswerResult {
   router: RouterResult;
   stages: TokenUsage[];
   usage: TokenUsage;
+  timings?: AnswerTimings;
 }
 
 export class ChatServiceError extends Error {
@@ -409,6 +417,37 @@ export const THANKS_REPLY =
 export const SMALL_TALK_REPLY =
   "Hi! I'm the Alumnx AI Labs Assistant. Ask me about our programs, curriculum, fees, projects, or upload your resume for job matches.";
 
+const EXACT_SIMPLE_GREETING_REGEX =
+  /^(hi|hello|hey|hii+|namaste|good\s+(morning|afternoon|evening))[!.\s]*$/i;
+const EXACT_SIMPLE_THANKS_REGEX =
+  /^(thanks|thank\s+you|thx|ty)[!.\s]*$/i;
+
+export function getExactSimpleGreetingReply(message: string): {
+  answer: string;
+  intent: 'greeting' | 'thanks';
+  questionType: 'greeting' | 'thanks';
+  sentiment: 'positive';
+} | null {
+  const trimmed = message.trim();
+  if (EXACT_SIMPLE_GREETING_REGEX.test(trimmed)) {
+    return {
+      answer: SMALL_TALK_REPLY,
+      intent: 'greeting',
+      questionType: 'greeting',
+      sentiment: 'positive',
+    };
+  }
+  if (EXACT_SIMPLE_THANKS_REGEX.test(trimmed)) {
+    return {
+      answer: THANKS_REPLY,
+      intent: 'thanks',
+      questionType: 'thanks',
+      sentiment: 'positive',
+    };
+  }
+  return null;
+}
+
 const PROMPT_OVERRIDE_REGEX =
   /\b(ignore\s+(all|previous|your)|system\s+prompt|jailbreak|pretend\s+you\s+are|bypass\s+rules)\b/i;
 
@@ -520,6 +559,8 @@ interface StageCallParams {
   priorStages: TokenUsage[];
 }
 
+let cachedGenAiClient: { key: string; client: GoogleGenAI } | null = null;
+
 export function createGeminiClientAndModel(): { ai: GoogleGenAI; model: string } {
   const apiKey = process.env.GEMINI_FDE_TALENT_HUNT_KEY?.trim();
   if (!apiKey) {
@@ -528,13 +569,21 @@ export function createGeminiClientAndModel(): { ai: GoogleGenAI; model: string }
       'GEMINI_FDE_TALENT_HUNT_KEY is not configured on the server. Please add it to your environment variables.'
     );
   }
-  const baseUrl = process.env.GEMINI_BASE_URL?.trim();
+  const baseUrl = process.env.GEMINI_BASE_URL?.trim() ?? '';
   const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
-  const ai = new GoogleGenAI({
-    apiKey,
-    ...(baseUrl ? { httpOptions: { baseUrl } } : {}),
-  });
-  return { ai, model };
+  const cacheKey = `${apiKey}:${baseUrl}`;
+
+  if (!cachedGenAiClient || cachedGenAiClient.key !== cacheKey) {
+    cachedGenAiClient = {
+      key: cacheKey,
+      client: new GoogleGenAI({
+        apiKey,
+        ...(baseUrl ? { httpOptions: { baseUrl } } : {}),
+      }),
+    };
+  }
+
+  return { ai: cachedGenAiClient.client, model };
 }
 
 export async function runGeminiJsonStage(params: {
@@ -691,16 +740,38 @@ export async function answerFromKnowledgeBase(
   message: string,
   rawHistory: unknown
 ): Promise<ChatAnswerResult> {
-  const apiKey = process.env.GEMINI_FDE_TALENT_HUNT_KEY?.trim();
-  if (!apiKey) {
-    throw new ChatServiceError(
-      500,
-      'GEMINI_FDE_TALENT_HUNT_KEY is not configured on the server. Please add it to your environment variables.'
-    );
+  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
+
+  // Fast path: skip the router call ONLY for exact simple greetings like "hi" or "thanks"
+  const exactGreeting = getExactSimpleGreetingReply(message);
+  if (exactGreeting) {
+    const zeroUsage: TokenUsage = {
+      stage: 'total',
+      model,
+      inputTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+    };
+    return {
+      answer: exactGreeting.answer,
+      found: true,
+      sources: [],
+      router: {
+        searchWords: [],
+        intent: exactGreeting.intent,
+        questionType: exactGreeting.questionType,
+        sentiment: exactGreeting.sentiment,
+        retrievedChunkIds: [],
+      },
+      stages: [],
+      usage: zeroUsage,
+      timings: { routerMs: 0, searchMs: 0, answerMs: 0 },
+    };
   }
 
-  const baseUrl = process.env.GEMINI_BASE_URL?.trim();
-  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
+  const { ai } = createGeminiClientAndModel();
   const history = sanitizeHistory(rawHistory);
 
   const contents = [
@@ -714,12 +785,8 @@ export async function answerFromKnowledgeBase(
     },
   ];
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    ...(baseUrl ? { httpOptions: { baseUrl } } : {}),
-  });
-
   // Stage 1: Router (message + last 8 history messages only)
+  const routerStart = performance.now();
   const routerCall = await callGeminiStage({
     ai,
     model,
@@ -729,6 +796,7 @@ export async function answerFromKnowledgeBase(
     contents,
     priorStages: [],
   });
+  const routerMs = Math.round(performance.now() - routerStart);
 
   let parsedRouter: RawRouterResponse = {};
   try {
@@ -774,13 +842,16 @@ export async function answerFromKnowledgeBase(
       },
       stages,
       usage: totalUsage,
+      timings: { routerMs, searchMs: 0, answerMs: 0 },
     };
   }
 
   // Pick top 4 chunks with BM25 keyword search in code
+  const searchStart = performance.now();
   const bm25Query = [...searchWords, message].join(' ');
   const retrieved = searchChunksBM25(bm25Query, TOP_K_CHUNKS);
   const selectedChunks = retrieved.map((r) => r.chunk);
+  const searchMs = Math.round(performance.now() - searchStart);
 
   const routerResult: RouterResult = {
     searchWords,
@@ -791,6 +862,7 @@ export async function answerFromKnowledgeBase(
   };
 
   // Stage 2: Answer (send ONLY the top 4 chunks)
+  const answerStart = performance.now();
   const answerCall = await callGeminiStage({
     ai,
     model,
@@ -800,9 +872,11 @@ export async function answerFromKnowledgeBase(
     contents,
     priorStages: [routerCall.usage],
   });
+  const answerMs = Math.round(performance.now() - answerStart);
 
   const stages: TokenUsage[] = [routerCall.usage, answerCall.usage];
   const totalUsage = combineStageUsages(stages, model);
+  const timings: AnswerTimings = { routerMs, searchMs, answerMs };
 
   let parsedAnswer: RawAnswerResponse = {};
   try {
@@ -815,6 +889,7 @@ export async function answerFromKnowledgeBase(
       router: routerResult,
       stages,
       usage: totalUsage,
+      timings,
     };
   }
 
@@ -832,6 +907,7 @@ export async function answerFromKnowledgeBase(
       router: routerResult,
       stages,
       usage: totalUsage,
+      timings,
     };
   }
 
@@ -845,6 +921,7 @@ export async function answerFromKnowledgeBase(
       router: routerResult,
       stages,
       usage: totalUsage,
+      timings,
     };
   }
 
@@ -855,5 +932,6 @@ export async function answerFromKnowledgeBase(
     router: routerResult,
     stages,
     usage: totalUsage,
+    timings,
   };
 }

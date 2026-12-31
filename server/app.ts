@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
@@ -17,7 +18,7 @@ import {
   ensureUserChatExists,
   getUserChatWithMessages,
   listUserChats,
-  loadRecentHistory,
+  loadRecentHistoryWithLastBot,
   recordFailedCallUsage,
   saveBotMessage,
   saveJobRecommendationMessage,
@@ -50,6 +51,7 @@ import {
 
 interface AuthenticatedRequest extends Request {
   user?: AuthenticatedUser;
+  authMs?: number;
 }
 
 const app = express();
@@ -72,8 +74,10 @@ async function requireAuth(
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  const authStart = performance.now();
   try {
     req.user = await verifyIdTokenFromRequest(req);
+    req.authMs = Math.round(performance.now() - authStart);
     next();
   } catch (err) {
     if (err instanceof AuthError) {
@@ -154,6 +158,7 @@ app.delete(
 );
 
 app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const reqStart = performance.now();
   const rawMessage = req.body?.message;
   if (typeof rawMessage !== 'string' || rawMessage.trim().length === 0) {
     res.status(400).json({ error: 'Message must be a non-empty string.' });
@@ -170,47 +175,81 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res: Respon
   let activeChatId: string | null = null;
 
   try {
-    // Enforce per-user 10 messages / minute rate limit in Firestore
-    const rateLimit = await checkAndConsumeRateLimit(uid);
-    if (!rateLimit.allowed) {
-      res.status(429).json({
-        error: `Rate limit reached (10 messages per minute). Please wait ${rateLimit.retryAfterSeconds}s and try again.`,
-      });
-      return;
-    }
-
+    // Run independent Firestore reads (rate limit, chat existence, last 8 messages) in parallel
+    const histStart = performance.now();
     let chatId: string;
+    let serverHistory: Awaited<ReturnType<typeof loadRecentHistoryWithLastBot>>['history'];
+    let lastBotMessageId: string | null;
+
     if (requestedChatId) {
-      const exists = await ensureUserChatExists(uid, requestedChatId);
+      const [rateLimit, exists, historyData] = await Promise.all([
+        checkAndConsumeRateLimit(uid),
+        ensureUserChatExists(uid, requestedChatId),
+        loadRecentHistoryWithLastBot(uid, requestedChatId, 8),
+      ]);
+
+      if (!rateLimit.allowed) {
+        res.status(429).json({
+          error: `Rate limit reached (10 messages per minute). Please wait ${rateLimit.retryAfterSeconds}s and try again.`,
+        });
+        return;
+      }
       if (!exists) {
         res.status(404).json({ error: 'Chat not found.' });
         return;
       }
+
       chatId = requestedChatId;
+      serverHistory = historyData.history;
+      lastBotMessageId = historyData.lastBotMessageId;
     } else {
+      const rateLimit = await checkAndConsumeRateLimit(uid);
+      if (!rateLimit.allowed) {
+        res.status(429).json({
+          error: `Rate limit reached (10 messages per minute). Please wait ${rateLimit.retryAfterSeconds}s and try again.`,
+        });
+        return;
+      }
       const created = await createUserChat(uid);
       chatId = created.id;
+      serverHistory = [];
+      lastBotMessageId = null;
     }
+    const historyMs = Math.round(performance.now() - histStart);
     activeChatId = chatId;
 
-    // Load last 8 messages strictly from Firestore (never trust browser history)
-    const serverHistory = await loadRecentHistory(uid, chatId, 8);
+    // Save the user message in parallel with Gemini router + BM25 + answer (history was already loaded)
+    const [userMessage, result] = await Promise.all([
+      saveUserMessage(uid, chatId, message),
+      answerFromKnowledgeBase(message, serverHistory),
+    ]);
 
-    // Save the user message
-    const userMessage = await saveUserMessage(uid, chatId, message);
+    // Update previous bot reaction sentiment & save new bot message in parallel before replying
+    const saveStart = performance.now();
+    const [, { message: botMessage, chat }] = await Promise.all([
+      updatePreviousBotReactionSentiment(
+        uid,
+        chatId,
+        result.router.sentiment,
+        lastBotMessageId
+      ),
+      saveBotMessage(uid, chatId, result),
+    ]);
+    const saveMs = Math.round(performance.now() - saveStart);
+    const totalMs = Math.round(performance.now() - reqStart) + (req.authMs ?? 0);
 
-    // Run router + BM25 + grounded answer
-    const result = await answerFromKnowledgeBase(message, serverHistory);
-
-    // Record user's reaction sentiment from the router call on the previous bot reply (no extra Gemini call)
-    await updatePreviousBotReactionSentiment(uid, chatId, result.router.sentiment);
-
-    // Save the bot message and update persisted chat totals
-    const { message: botMessage, chat } = await saveBotMessage(
-      uid,
-      chatId,
-      result
-    );
+    // Structured timing log (no message text or secrets)
+    console.log('[TIMING]', {
+      route: '/api/chat',
+      authMs: req.authMs ?? 0,
+      historyMs,
+      routerMs: result.timings?.routerMs ?? 0,
+      searchMs: result.timings?.searchMs ?? 0,
+      answerMs: result.timings?.answerMs ?? 0,
+      mcpMs: 0,
+      saveMs,
+      totalMs,
+    });
 
     res.json({
       chatId,
@@ -269,6 +308,7 @@ app.post(
   requireAuth,
   handleResumeUploadMiddleware,
   async (req: AuthenticatedRequest, res: Response) => {
+    const reqStart = performance.now();
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: 'Please upload a .pdf or .docx resume file.' });
@@ -297,7 +337,15 @@ app.post(
     const recordedStages: TokenUsage[] = [];
 
     try {
-      const rateLimit = await checkAndConsumeRateLimit(uid);
+      // Run rate limit, chat check, and PDF/DOCX text extraction in parallel
+      const prepStart = performance.now();
+      const [rateLimit, chatExists, rawText] = await Promise.all([
+        checkAndConsumeRateLimit(uid),
+        requestedChatId ? ensureUserChatExists(uid, requestedChatId) : Promise.resolve(true),
+        extractTextFromResume(file.buffer, file.originalname),
+      ]);
+      const historyMs = Math.round(performance.now() - prepStart);
+
       if (!rateLimit.allowed) {
         res.status(429).json({
           error: `Rate limit reached (10 messages per minute). Please wait ${rateLimit.retryAfterSeconds}s and try again.`,
@@ -305,13 +353,13 @@ app.post(
         return;
       }
 
+      if (requestedChatId && !chatExists) {
+        res.status(404).json({ error: 'Chat not found.' });
+        return;
+      }
+
       let chatId: string;
       if (requestedChatId) {
-        const exists = await ensureUserChatExists(uid, requestedChatId);
-        if (!exists) {
-          res.status(404).json({ error: 'Chat not found.' });
-          return;
-        }
         chatId = requestedChatId;
       } else {
         const created = await createUserChat(uid);
@@ -319,36 +367,48 @@ app.post(
       }
       activeChatId = chatId;
 
-      // 1. Read text from PDF (unpdf) or DOCX (mammoth)
-      const rawText = await extractTextFromResume(file.buffer, file.originalname);
-
-      // 2. Scrub PII (email, phone, address) BEFORE sending to Gemini or MCP
+      // Scrub PII (email, phone, address) BEFORE sending to Gemini or MCP
       const scrubbedText = scrubPii(rawText);
 
-      // 3. Extract structured skills, experience, and projects via Gemini
-      const { profile, usage: extractUsage } = await extractResumeProfile(scrubbedText);
+      // Run Gemini resume extraction, MCP job search, and user attachment save in parallel
+      let extractMs = 0;
+      let mcpMs = 0;
+
+      const extractPromise = (async () => {
+        const t0 = performance.now();
+        const resExtract = await extractResumeProfile(scrubbedText);
+        extractMs = Math.round(performance.now() - t0);
+        return resExtract;
+      })();
+
+      const mcpPromise = (async () => {
+        const t0 = performance.now();
+        const resJobs = await searchJobsViaMcp(scrubbedText, 15);
+        mcpMs = Math.round(performance.now() - t0);
+        return resJobs;
+      })();
+
+      const [{ profile, usage: extractUsage }, mcpJobs, userMessage] =
+        await Promise.all([
+          extractPromise,
+          mcpPromise,
+          saveResumeUploadMessage(uid, chatId, {
+            name: file.originalname,
+            size: file.size,
+            extension,
+          }),
+        ]);
       recordedStages.push(extractUsage);
 
-      // 4. Save ONLY skills, experience level, and projects (never file or full text)
-      await saveResumeProfileSummary(uid, profile);
-
-      // 5. Save user attachment bubble in chat history
-      const userMessage = await saveResumeUploadMessage(uid, chatId, {
-        name: file.originalname,
-        size: file.size,
-        extension,
-      });
-
-      // 6. Query Alumnx MCP search_jobs_by_resume for ~15 jobs (allowlist only, never post_job)
-      const mcpJobs = await searchJobsViaMcp(scrubbedText, 15);
-
-      // 7. Filter by experience, score matching skills, verify proof lines, pick best 5
+      // Filter by experience, score matching skills, verify proof lines, pick best 5
+      const rankStart = performance.now();
       const { recommendations, upskilling } = rankJobsForResume(
         mcpJobs,
         profile,
         scrubbedText,
         5
       );
+      const searchMs = Math.round(performance.now() - rankStart);
 
       const resumeSummary: ResumeSummary = {
         skillsCount: profile.skills.length,
@@ -365,19 +425,33 @@ app.post(
           ? `Found ${recommendations.length} top matching job${recommendations.length === 1 ? '' : 's'} from Alumnx based on your resume (${profile.skills.length} verified skills, ${profile.experience.level} level).`
           : 'No strong match found for your resume.';
 
-      // 8. Save job cards message & update persisted chat totals
-      const { message: botMessage, chat } = await saveJobRecommendationMessage(
-        uid,
-        chatId,
-        {
+      // Save structured resume profile summary + job cards message in parallel before replying
+      const saveStart = performance.now();
+      const [, { message: botMessage, chat }] = await Promise.all([
+        saveResumeProfileSummary(uid, profile),
+        saveJobRecommendationMessage(uid, chatId, {
           text: summaryText,
           resumeSummary,
           jobRecommendations: recommendations,
           upskilling,
           stages: recordedStages,
           usage: totalUsage,
-        }
-      );
+        }),
+      ]);
+      const saveMs = Math.round(performance.now() - saveStart);
+      const totalMs = Math.round(performance.now() - reqStart) + (req.authMs ?? 0);
+
+      console.log('[TIMING]', {
+        route: '/api/resume',
+        authMs: req.authMs ?? 0,
+        historyMs,
+        routerMs: 0,
+        searchMs,
+        answerMs: extractMs,
+        mcpMs,
+        saveMs,
+        totalMs,
+      });
 
       res.json({
         chatId,

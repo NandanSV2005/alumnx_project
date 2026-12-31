@@ -355,15 +355,23 @@ export async function ensureUserChatExists(
   return snap.exists;
 }
 
-export async function loadRecentHistory(
+export async function loadRecentHistoryWithLastBot(
   uid: string,
   chatId: string,
   limit = MAX_SERVER_HISTORY
-): Promise<HistoryItem[]> {
+): Promise<{ history: HistoryItem[]; lastBotMessageId: string | null }> {
   const snap = await chatMessagesCollection(uid, chatId)
     .orderBy('createdAt', 'desc')
     .limit(limit)
     .get();
+
+  let lastBotMessageId: string | null = null;
+  for (const doc of snap.docs) {
+    if (doc.data().sender === 'bot') {
+      lastBotMessageId = doc.id;
+      break;
+    }
+  }
 
   const items: HistoryItem[] = [];
   for (const doc of snap.docs.reverse()) {
@@ -376,7 +384,16 @@ export async function loadRecentHistory(
     });
   }
 
-  return items;
+  return { history: items, lastBotMessageId };
+}
+
+export async function loadRecentHistory(
+  uid: string,
+  chatId: string,
+  limit = MAX_SERVER_HISTORY
+): Promise<HistoryItem[]> {
+  const { history } = await loadRecentHistoryWithLastBot(uid, chatId, limit);
+  return history;
 }
 
 export async function saveUserMessage(
@@ -685,10 +702,24 @@ export async function saveJobRecommendationMessage(
 export async function updatePreviousBotReactionSentiment(
   uid: string,
   chatId: string,
-  rawRouterSentiment: string
+  rawRouterSentiment: string,
+  knownBotMessageId?: string | null
 ): Promise<void> {
   const mapped = mapRouterSentiment(rawRouterSentiment);
   if (!mapped) return;
+
+  // Fast path: direct doc write when we already know the previous bot message ID from loadRecentHistoryWithLastBot
+  if (knownBotMessageId) {
+    await chatMessagesCollection(uid, chatId)
+      .doc(knownBotMessageId)
+      .set({ aiReactionSentiment: mapped }, { merge: true });
+    return;
+  }
+
+  if (knownBotMessageId === null) {
+    // Confirmed there was no prior bot message in this chat — skip redundant query
+    return;
+  }
 
   const snap = await chatMessagesCollection(uid, chatId)
     .orderBy('createdAt', 'desc')

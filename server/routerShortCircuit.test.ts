@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { isNonQuestionMessage } from './admin.js';
 import {
   COMPLAINT_REPLY,
+  getExactSimpleGreetingReply,
   getRouterShortCircuitReply,
   SMALL_TALK_REPLY,
   THANKS_REPLY,
@@ -62,5 +63,13 @@ assert.equal(
   isNonQuestionMessage('factual', 'out_of_scope', 'What is the capital of France?'),
   false
 );
+
+// 7. Exact simple greeting/thanks fast-path (skips router call ONLY for exact simple greetings/thanks)
+assert.equal(getExactSimpleGreetingReply('hi')?.answer, SMALL_TALK_REPLY);
+assert.equal(getExactSimpleGreetingReply('Hello!')?.intent, 'greeting');
+assert.equal(getExactSimpleGreetingReply('thanks')?.answer, THANKS_REPLY);
+assert.equal(getExactSimpleGreetingReply('Thank you!')?.intent, 'thanks');
+assert.equal(getExactSimpleGreetingReply('hi, what is the fee?'), null);
+assert.equal(getExactSimpleGreetingReply("that's not helpful"), null);
 
 console.log('ROUTER_SHORT_CIRCUIT_TESTS_PASSED');

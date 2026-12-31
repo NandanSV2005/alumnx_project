@@ -228,6 +228,7 @@ export default function App() {
 
   const [input, setInput] = useState('');
   const [isTyping, setIsTyping] = useState(false);
+  const [typingLabel, setTypingLabel] = useState<string>('Typing...');
   const [error, setError] = useState<string | null>(null);
   const [openSources, setOpenSources] = useState<Record<string, boolean>>({});
   const [pendingResume, setPendingResume] = useState<{
@@ -524,6 +525,7 @@ export default function App() {
     };
 
     setMessages((prev) => [...prev, optimisticUserMessage]);
+    setTypingLabel('Typing...');
     setIsTyping(true);
 
     try {
@@ -657,7 +659,11 @@ export default function App() {
     };
 
     setMessages((prev) => [...prev, optimisticUserMessage]);
+    setTypingLabel('Reading resume...');
     setIsTyping(true);
+    const phaseTimer = window.setTimeout(() => {
+      setTypingLabel('Finding jobs...');
+    }, 900);
 
     try {
       const formData = new FormData();
@@ -731,7 +737,9 @@ export default function App() {
           : 'Unable to analyse resume. Please try again.';
       setError(message);
     } finally {
+      window.clearTimeout(phaseTimer);
       setIsTyping(false);
+      setTypingLabel('Typing...');
     }
   }
 
@@ -950,7 +958,9 @@ export default function App() {
                 Alumnx AI Labs Assistant
               </h1>
               {isTyping ? (
-                <p className="text-xs leading-tight text-emerald-100">typing...</p>
+                <p className="text-xs leading-tight text-emerald-100">
+                  {typingLabel.toLowerCase()}
+                </p>
               ) : activeChat ? (
                 <p className="truncate text-xs leading-tight text-emerald-100">
                   {activeChat.title}
@@ -1306,13 +1316,18 @@ export default function App() {
                 {isTyping && (
                   <div className="flex w-full justify-start">
                     <div
-                      className="flex items-center gap-1 rounded-lg rounded-tl-none bg-white px-4 py-3 shadow-xs"
+                      className="flex items-center gap-2 rounded-lg rounded-tl-none bg-white px-4 py-3 shadow-xs"
                       role="status"
-                      aria-label="Assistant is typing"
+                      aria-label={typingLabel}
                     >
-                      <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
-                      <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
-                      <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
+                      <div className="flex items-center gap-1">
+                        <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
+                        <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
+                        <span className="typing-dot h-2 w-2 rounded-full bg-[#8696A0]" />
+                      </div>
+                      <span className="text-xs font-medium text-[#54656F]">
+                        {typingLabel}
+                      </span>
                     </div>
                   </div>
                 )}

@@ -182,6 +182,13 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
   return jobs;
 }
 
+interface CachedToolSchema {
+  resumeParam: string;
+  topNParam: string | null;
+}
+
+let cachedSchema: { urlKey: string; schema: CachedToolSchema } | null = null;
+
 export async function searchJobsViaMcp(
   scrubbedResumeText: string,
   topN = 15
@@ -210,41 +217,51 @@ export async function searchJobsViaMcp(
   try {
     await client.connect(transport);
 
-    // Always call listTools first and inspect the real schema
-    const toolsResult = await client.listTools();
-    const targetTool = toolsResult.tools.find((t) => t.name === ALLOWED_TOOL_NAME);
-
-    if (!targetTool) {
-      throw new ChatServiceError(
-        502,
-        'The job search service does not expose search_jobs_by_resume.'
-      );
-    }
-
-    // Build arguments dynamically following the real inputSchema
-    const schemaProps =
-      targetTool.inputSchema &&
-      typeof targetTool.inputSchema === 'object' &&
-      'properties' in targetTool.inputSchema &&
-      targetTool.inputSchema.properties &&
-      typeof targetTool.inputSchema.properties === 'object'
-        ? (targetTool.inputSchema.properties as Record<string, unknown>)
-        : {};
-
-    const args: Record<string, unknown> = {};
-    if ('resumeText' in schemaProps) {
-      args.resumeText = scrubbedResumeText.slice(0, 12_000);
-    } else if ('resume' in schemaProps) {
-      args.resume = scrubbedResumeText.slice(0, 12_000);
+    // Call listTools first on cold start and cache the discovered schema for warm reuse
+    let schema: CachedToolSchema;
+    if (cachedSchema && cachedSchema.urlKey === mcpUrlRaw) {
+      schema = cachedSchema.schema;
     } else {
-      args.resumeText = scrubbedResumeText.slice(0, 12_000);
+      const toolsResult = await client.listTools();
+      const targetTool = toolsResult.tools.find((t) => t.name === ALLOWED_TOOL_NAME);
+
+      if (!targetTool) {
+        throw new ChatServiceError(
+          502,
+          'The job search service does not expose search_jobs_by_resume.'
+        );
+      }
+
+      const schemaProps =
+        targetTool.inputSchema &&
+        typeof targetTool.inputSchema === 'object' &&
+        'properties' in targetTool.inputSchema &&
+        targetTool.inputSchema.properties &&
+        typeof targetTool.inputSchema.properties === 'object'
+          ? (targetTool.inputSchema.properties as Record<string, unknown>)
+          : {};
+
+      schema = {
+        resumeParam:
+          'resumeText' in schemaProps
+            ? 'resumeText'
+            : 'resume' in schemaProps
+              ? 'resume'
+              : 'resumeText',
+        topNParam:
+          'topN' in schemaProps
+            ? 'topN'
+            : 'limit' in schemaProps
+              ? 'limit'
+              : null,
+      };
+      cachedSchema = { urlKey: mcpUrlRaw, schema };
     }
 
-    if ('topN' in schemaProps) {
-      args.topN = topN;
-    } else if ('limit' in schemaProps) {
-      args.limit = topN;
-    }
+    const args: Record<string, unknown> = {
+      [schema.resumeParam]: scrubbedResumeText.slice(0, 12_000),
+      ...(schema.topNParam ? { [schema.topNParam]: topN } : {}),
+    };
 
     // Hard allowlist: ONLY search_jobs_by_resume is ever invoked (never post_job)
     const callResult = await client.callTool({

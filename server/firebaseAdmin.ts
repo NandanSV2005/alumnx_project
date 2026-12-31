@@ -58,12 +58,21 @@ function getFirebaseAdminApp(): App {
   });
 }
 
+let cachedAuth: Auth | null = null;
+let cachedDb: Firestore | null = null;
+
 export function getAdminAuth(): Auth {
-  return getAuth(getFirebaseAdminApp());
+  if (!cachedAuth) {
+    cachedAuth = getAuth(getFirebaseAdminApp());
+  }
+  return cachedAuth;
 }
 
 export function getAdminDb(): Firestore {
-  return getFirestore(getFirebaseAdminApp());
+  if (!cachedDb) {
+    cachedDb = getFirestore(getFirebaseAdminApp());
+  }
+  return cachedDb;
 }
 
 export async function verifyIdTokenFromRequest(
