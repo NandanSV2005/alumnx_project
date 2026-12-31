@@ -258,6 +258,32 @@ export function resolveEffectiveSentiment(msg: {
   return { value: 'not_evaluated', source: 'Not evaluated' };
 }
 
+const NON_QUESTION_TYPES = new Set([
+  'complaint',
+  'thanks',
+  'small_talk',
+  'greeting',
+]);
+
+const COMPLAINT_OR_SMALLTALK_TEXT_REGEX =
+  /^(that'?s?\s+not\s+helpful|not\s+helpful|unhelpful|thanks|thank\s+you|thx|ty|hi|hello|hey|ok|okay|bye|goodbye|cool|great)[!.\s]*$/i;
+
+export function isNonQuestionMessage(
+  questionType?: string,
+  intent?: string,
+  text?: string
+): boolean {
+  const qt = (questionType ?? '').toLowerCase().trim();
+  const it = (intent ?? '').toLowerCase().trim();
+  if (NON_QUESTION_TYPES.has(qt) || NON_QUESTION_TYPES.has(it)) {
+    return true;
+  }
+  if (text && COMPLAINT_OR_SMALLTALK_TEXT_REGEX.test(text.trim())) {
+    return true;
+  }
+  return false;
+}
+
 function toDayString(epochMs: number): string {
   const d = new Date(epochMs);
   return d.toISOString().slice(0, 10);
@@ -514,9 +540,16 @@ export async function getAdminDashboardData(): Promise<AdminDashboardData> {
           dayPrev.estimatedCostUsd = Number((dayPrev.estimatedCostUsd + qCost).toFixed(6));
           dayMap.set(dayKey, dayPrev);
 
-          // Unanswered questions
+          // Unanswered questions (exclude complaints, thanks, and small talk)
           const foundVal = typeof m.found === 'boolean' ? m.found : null;
-          if (foundVal === false && lastUserQuestion && lastUserQuestion !== '[Resume uploaded]') {
+          const msgQuestionType =
+            typeof m.questionType === 'string' ? m.questionType : undefined;
+          if (
+            foundVal === false &&
+            lastUserQuestion &&
+            lastUserQuestion !== '[Resume uploaded]' &&
+            !isNonQuestionMessage(msgQuestionType, intent, lastUserQuestion)
+          ) {
             unansweredQuestions.push({
               chatId: chatDoc.id,
               anonUser,
