@@ -525,10 +525,22 @@ app.post(
     const reqStart = performance.now();
     const uid = req.user!.uid;
 
-    const validRoles: RoleChoice[] = ['AI/ML', 'Web development', 'Data', 'Other'];
+    const validRoles: RoleChoice[] = [
+      'AI/ML',
+      'Web development',
+      'Data',
+      'Software / Backend',
+      'Forward Deployed Engineer',
+      'DevOps / Cloud',
+      'Other',
+    ];
     const validLocations: LocationChoice[] = [
       'Bengaluru',
       'Hyderabad',
+      'Pune',
+      'Chennai',
+      'Delhi NCR',
+      'Mumbai',
       'Anywhere in India',
       'Outside India',
     ];

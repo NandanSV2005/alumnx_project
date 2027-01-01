@@ -51,10 +51,22 @@ import type {
 const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'] as const;
 
-const ROLE_OPTIONS = ['AI/ML', 'Web development', 'Data', 'Other'] as const;
+const ROLE_OPTIONS = [
+  'AI/ML',
+  'Web development',
+  'Data',
+  'Software / Backend',
+  'Forward Deployed Engineer',
+  'DevOps / Cloud',
+  'Other',
+] as const;
 const LOCATION_OPTIONS = [
   'Bengaluru',
   'Hyderabad',
+  'Pune',
+  'Chennai',
+  'Delhi NCR',
+  'Mumbai',
   'Anywhere in India',
   'Outside India',
 ] as const;
@@ -1325,7 +1337,7 @@ export default function App() {
                                           key={opt}
                                           type="button"
                                           onClick={() => setRefineRole(opt)}
-                                          className={`rounded-full border px-2.5 py-1 transition-colors ${
+                                          className={`rounded-full border px-2.5 py-1 text-[11px] leading-snug sm:text-xs transition-colors ${
                                             refineRole === opt
                                               ? 'border-[#008069] bg-[#008069] font-medium text-white'
                                               : 'border-black/15 bg-white text-[#3B4A54] hover:bg-black/5'
@@ -1359,7 +1371,7 @@ export default function App() {
                                           key={opt}
                                           type="button"
                                           onClick={() => setRefineLocation(opt)}
-                                          className={`rounded-full border px-2.5 py-1 transition-colors ${
+                                          className={`rounded-full border px-2.5 py-1 text-[11px] leading-snug sm:text-xs transition-colors ${
                                             refineLocation === opt
                                               ? 'border-[#008069] bg-[#008069] font-medium text-white'
                                               : 'border-black/15 bg-white text-[#3B4A54] hover:bg-black/5'

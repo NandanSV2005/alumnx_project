@@ -668,10 +668,21 @@ export function rankJobsForResume(
   return { recommendations, upskilling };
 }
 
-export type RoleChoice = 'AI/ML' | 'Web development' | 'Data' | 'Other';
+export type RoleChoice =
+  | 'AI/ML'
+  | 'Web development'
+  | 'Data'
+  | 'Software / Backend'
+  | 'Forward Deployed Engineer'
+  | 'DevOps / Cloud'
+  | 'Other';
 export type LocationChoice =
   | 'Bengaluru'
   | 'Hyderabad'
+  | 'Pune'
+  | 'Chennai'
+  | 'Delhi NCR'
+  | 'Mumbai'
   | 'Anywhere in India'
   | 'Outside India';
 export type WorkModeChoice = 'Remote' | 'Hybrid' | 'Office' | 'Any';
@@ -696,14 +707,20 @@ const INDIA_LOCATION_TERMS = [
   'bangalore',
   'hyderabad',
   'mumbai',
+  'bombay',
+  'navi mumbai',
+  'thane',
   'pune',
   'chennai',
+  'madras',
   'delhi',
   'new delhi',
   'ncr',
   'noida',
   'gurgaon',
   'gurugram',
+  'faridabad',
+  'ghaziabad',
   'kolkata',
   'ahmedabad',
   'jaipur',
@@ -752,6 +769,12 @@ export function getKeywordsForRole(
       return ['React', 'Full Stack'];
     case 'Data':
       return ['Data'];
+    case 'Software / Backend':
+      return ['Backend'];
+    case 'Forward Deployed Engineer':
+      return ['Forward Deployed', 'FDE'];
+    case 'DevOps / Cloud':
+      return ['DevOps', 'Cloud'];
     case 'Other': {
       const cleaned = (customRole ?? '').trim();
       return cleaned ? [cleaned] : [];
@@ -776,6 +799,28 @@ export function matchesLocationFilter(
       return containsWholeTerm(norm, 'bengaluru') || containsWholeTerm(norm, 'bangalore');
     case 'Hyderabad':
       return containsWholeTerm(norm, 'hyderabad');
+    case 'Pune':
+      return containsWholeTerm(norm, 'pune');
+    case 'Chennai':
+      return containsWholeTerm(norm, 'chennai') || containsWholeTerm(norm, 'madras');
+    case 'Delhi NCR':
+      return (
+        containsWholeTerm(norm, 'delhi') ||
+        containsWholeTerm(norm, 'new delhi') ||
+        containsWholeTerm(norm, 'ncr') ||
+        containsWholeTerm(norm, 'gurugram') ||
+        containsWholeTerm(norm, 'gurgaon') ||
+        containsWholeTerm(norm, 'noida') ||
+        containsWholeTerm(norm, 'faridabad') ||
+        containsWholeTerm(norm, 'ghaziabad')
+      );
+    case 'Mumbai':
+      return (
+        containsWholeTerm(norm, 'mumbai') ||
+        containsWholeTerm(norm, 'bombay') ||
+        containsWholeTerm(norm, 'navi mumbai') ||
+        containsWholeTerm(norm, 'thane')
+      );
     case 'Anywhere in India':
       return isIndia;
     case 'Outside India':

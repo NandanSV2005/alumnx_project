@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   buildUpskillingRecommendation,
   getJobDedupeKey,
+  getKeywordsForRole,
   matchesLocationFilter,
   matchesWorkModeFilter,
   rankJobsForResume,
@@ -482,6 +483,25 @@ function makeProfile(
     5
   );
   assert.equal(noMatch.length, 0, 'Must return 0 when nothing matches chosen filters');
+
+  // 8. New roles & locations + common city name aliases
+  assert.deepEqual(getKeywordsForRole('Software / Backend'), ['Backend']);
+  assert.deepEqual(getKeywordsForRole('Forward Deployed Engineer'), ['Forward Deployed', 'FDE']);
+  assert.deepEqual(getKeywordsForRole('DevOps / Cloud'), ['DevOps', 'Cloud']);
+
+  assert.equal(matchesLocationFilter('Bangalore, India', 'Bengaluru'), true);
+  assert.equal(matchesLocationFilter('Bengaluru, Karnataka', 'Bengaluru'), true);
+  assert.equal(matchesLocationFilter('New Delhi, India', 'Delhi NCR'), true);
+  assert.equal(matchesLocationFilter('Gurugram, Haryana', 'Delhi NCR'), true);
+  assert.equal(matchesLocationFilter('Gurgaon, India', 'Delhi NCR'), true);
+  assert.equal(matchesLocationFilter('Noida, UP', 'Delhi NCR'), true);
+  assert.equal(matchesLocationFilter('Mumbai, Maharashtra', 'Mumbai'), true);
+  assert.equal(matchesLocationFilter('Bombay, India', 'Mumbai'), true);
+  assert.equal(matchesLocationFilter('Pune, India', 'Pune'), true);
+  assert.equal(matchesLocationFilter('Chennai, Tamil Nadu', 'Chennai'), true);
+  assert.equal(matchesLocationFilter('Pune, India', 'Mumbai'), false);
+  assert.equal(matchesLocationFilter('Hyderabad, India', 'Delhi NCR'), false);
+  assert.equal(matchesLocationFilter('', 'Delhi NCR'), false);
 }
 
 console.log('ALL_JOB_RANKER_TESTS_PASSED');
