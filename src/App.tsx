@@ -51,6 +51,19 @@ import type {
 const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'] as const;
 
+const ROLE_OPTIONS = ['AI/ML', 'Web development', 'Data', 'Other'] as const;
+const LOCATION_OPTIONS = [
+  'Bengaluru',
+  'Hyderabad',
+  'Anywhere in India',
+  'Outside India',
+] as const;
+const WORK_MODE_OPTIONS = ['Remote', 'Hybrid', 'Office', 'Any'] as const;
+
+type RoleOption = (typeof ROLE_OPTIONS)[number];
+type LocationOption = (typeof LOCATION_OPTIONS)[number];
+type WorkModeOption = (typeof WORK_MODE_OPTIONS)[number];
+
 function formatTime(input: Date | number): string {
   const date = typeof input === 'number' ? new Date(input) : input;
   return date.toLocaleTimeString([], {
@@ -235,6 +248,11 @@ export default function App() {
     file: File;
     extension: '.pdf' | '.docx';
   } | null>(null);
+  const [refineOpenForMsgId, setRefineOpenForMsgId] = useState<string | null>(null);
+  const [refineRole, setRefineRole] = useState<RoleOption>('AI/ML');
+  const [refineCustomRole, setRefineCustomRole] = useState('');
+  const [refineLocation, setRefineLocation] = useState<LocationOption>('Bengaluru');
+  const [refineWorkMode, setRefineWorkMode] = useState<WorkModeOption>('Any');
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -743,6 +761,61 @@ export default function App() {
     }
   }
 
+  async function handleRefineSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isTyping) return;
+    if (refineRole === 'Other' && !refineCustomRole.trim()) {
+      setError('Please enter a short role name for Other.');
+      return;
+    }
+
+    setError(null);
+    setRefineOpenForMsgId(null);
+    setTypingLabel('Finding jobs...');
+    setIsTyping(true);
+
+    try {
+      const response = await authedFetch('/api/jobs/refine', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(activeChatId ? { chatId: activeChatId } : {}),
+          role: refineRole,
+          ...(refineRole === 'Other' ? { customRole: refineCustomRole.trim() } : {}),
+          location: refineLocation,
+          workMode: refineWorkMode,
+        }),
+      });
+
+      const data = (await response.json().catch(() => null)) as ChatApiResponse | null;
+
+      if (!response.ok || !data || !data.botMessage) {
+        throw new Error(data?.error || 'Could not refine job results.');
+      }
+
+      if (data.chatId) {
+        setActiveChatId(data.chatId);
+      }
+
+      if (data.chat) {
+        const updatedChat = data.chat;
+        setChats((prev) => {
+          const filtered = prev.filter((c) => c.id !== updatedChat.id);
+          return [updatedChat, ...filtered];
+        });
+      }
+
+      const appended: ChatMessage[] = [];
+      if (data.userMessage) appended.push(dtoToMessage(data.userMessage));
+      appended.push(dtoToMessage(data.botMessage));
+      setMessages((prev) => [...prev, ...appended]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to refine jobs.');
+    } finally {
+      setIsTyping(false);
+      setTypingLabel('Typing...');
+    }
+  }
+
   // Loading auth state
   if (authLoading) {
     return (
@@ -1076,18 +1149,23 @@ export default function App() {
                                     <p className="mt-0.5 text-[#54656F]">
                                       {job.company || 'Company'} · {job.experienceText} ·{' '}
                                       {job.location}
+                                      {job.workMode && job.workMode !== 'unknown'
+                                        ? ` · ${job.workMode[0].toUpperCase()}${job.workMode.slice(1)}`
+                                        : ''}
                                     </p>
                                   </div>
                                   <span
                                     className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                                      job.score >= 70
-                                        ? 'bg-emerald-100 text-emerald-800'
-                                        : job.score >= 50
-                                          ? 'bg-amber-100 text-amber-800'
-                                          : 'bg-rose-100 text-rose-800'
+                                      job.score === null
+                                        ? 'bg-slate-100 text-slate-700'
+                                        : job.score >= 70
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : job.score >= 50
+                                            ? 'bg-amber-100 text-amber-800'
+                                            : 'bg-rose-100 text-rose-800'
                                     }`}
                                   >
-                                    {job.score}% match
+                                    {job.score === null ? 'Not scored' : `${job.score}% match`}
                                   </span>
                                 </div>
 
@@ -1130,7 +1208,9 @@ export default function App() {
                                   </div>
                                 )}
 
-                                {job.score >= 50 && job.highlights.length > 0 && (
+                                {job.score !== null &&
+                                  job.score >= 50 &&
+                                  job.highlights.length > 0 && (
                                   <div className="mt-2">
                                     <p className="font-medium text-[#3B4A54]">
                                       What to highlight (
@@ -1195,6 +1275,148 @@ export default function App() {
                               )}
                           </div>
                         )}
+
+                        {!isUser &&
+                          (msg.intent === 'resume_job_match' ||
+                            msg.intent === 'job_refine' ||
+                            Boolean(msg.resumeSummary) ||
+                            (msg.jobRecommendations &&
+                              msg.jobRecommendations.length > 0)) && (
+                            <div className="mt-2.5 border-t border-black/10 pt-2">
+                              {refineOpenForMsgId !== msg.id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setRefineOpenForMsgId(msg.id)}
+                                  disabled={isTyping}
+                                  className="text-xs font-medium text-[#008069] hover:underline disabled:opacity-50"
+                                >
+                                  {msg.intent === 'job_refine' &&
+                                  (!msg.jobRecommendations ||
+                                    msg.jobRecommendations.length === 0)
+                                    ? 'Change an answer'
+                                    : "Not what you're looking for?"}
+                                </button>
+                              ) : (
+                                <form
+                                  onSubmit={handleRefineSubmit}
+                                  className="space-y-2.5 rounded-lg border border-black/10 bg-[#F7F8FA] p-3 text-xs"
+                                >
+                                  <div className="flex items-center justify-between">
+                                    <span className="font-semibold text-[#111B21]">
+                                      Refine job search (3 quick taps)
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setRefineOpenForMsgId(null)}
+                                      className="text-[#667781] hover:text-[#111B21]"
+                                      aria-label="Close refine form"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+
+                                  <div>
+                                    <p className="mb-1 font-medium text-[#3B4A54]">
+                                      1. Role
+                                    </p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {ROLE_OPTIONS.map((opt) => (
+                                        <button
+                                          key={opt}
+                                          type="button"
+                                          onClick={() => setRefineRole(opt)}
+                                          className={`rounded-full border px-2.5 py-1 transition-colors ${
+                                            refineRole === opt
+                                              ? 'border-[#008069] bg-[#008069] font-medium text-white'
+                                              : 'border-black/15 bg-white text-[#3B4A54] hover:bg-black/5'
+                                          }`}
+                                        >
+                                          {opt}
+                                        </button>
+                                      ))}
+                                    </div>
+                                    {refineRole === 'Other' && (
+                                      <input
+                                        type="text"
+                                        value={refineCustomRole}
+                                        onChange={(e) =>
+                                          setRefineCustomRole(e.target.value)
+                                        }
+                                        maxLength={50}
+                                        placeholder="e.g., DevOps, Product Manager, Mobile"
+                                        className="mt-1.5 w-full rounded-md border border-black/15 bg-white px-2.5 py-1.5 text-xs text-[#111B21] outline-none focus:border-[#008069]"
+                                      />
+                                    )}
+                                  </div>
+
+                                  <div>
+                                    <p className="mb-1 font-medium text-[#3B4A54]">
+                                      2. Location
+                                    </p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {LOCATION_OPTIONS.map((opt) => (
+                                        <button
+                                          key={opt}
+                                          type="button"
+                                          onClick={() => setRefineLocation(opt)}
+                                          className={`rounded-full border px-2.5 py-1 transition-colors ${
+                                            refineLocation === opt
+                                              ? 'border-[#008069] bg-[#008069] font-medium text-white'
+                                              : 'border-black/15 bg-white text-[#3B4A54] hover:bg-black/5'
+                                          }`}
+                                        >
+                                          {opt}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <p className="mb-1 font-medium text-[#3B4A54]">
+                                      3. Work mode
+                                    </p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {WORK_MODE_OPTIONS.map((opt) => (
+                                        <button
+                                          key={opt}
+                                          type="button"
+                                          onClick={() => setRefineWorkMode(opt)}
+                                          className={`rounded-full border px-2.5 py-1 transition-colors ${
+                                            refineWorkMode === opt
+                                              ? 'border-[#008069] bg-[#008069] font-medium text-white'
+                                              : 'border-black/15 bg-white text-[#3B4A54] hover:bg-black/5'
+                                          }`}
+                                        >
+                                          {opt}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex justify-end gap-2 pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setRefineOpenForMsgId(null)}
+                                      className="rounded-md border border-black/15 bg-white px-2.5 py-1 text-xs font-medium text-[#3B4A54] hover:bg-black/5"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="submit"
+                                      disabled={
+                                        isTyping ||
+                                        (refineRole === 'Other' &&
+                                          !refineCustomRole.trim())
+                                      }
+                                      className="rounded-md bg-[#008069] px-3 py-1 text-xs font-medium text-white hover:bg-[#006D59] disabled:opacity-50"
+                                    >
+                                      Find matching jobs
+                                    </button>
+                                  </div>
+                                </form>
+                              )}
+                            </div>
+                          )}
 
                         <div className="mt-1 flex items-center justify-between gap-3">
                           {hasSources ? (

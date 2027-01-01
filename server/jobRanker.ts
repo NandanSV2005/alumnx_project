@@ -1,6 +1,6 @@
 import { normalizeForMatch } from './gemini.js';
 import { KNOWLEDGE_BASE, KNOWLEDGE_CHUNKS } from './knowledge.js';
-import type { ParsedJob } from './mcpJobs.js';
+import type { JobWorkMode, ParsedJob } from './mcpJobs.js';
 import {
   findVerifiedLineForTerm,
   getResumeLines,
@@ -19,8 +19,9 @@ export interface RankedJobRecommendation {
   company: string;
   experienceText: string;
   location: string;
+  workMode?: JobWorkMode;
   applyUrl: string | null;
-  score: number;
+  score: number | null;
   experienceEligible: boolean;
   matchedSkills: VerifiedSkillMatch[];
   missingSkills: string[];
@@ -614,6 +615,7 @@ export function rankJobsForResume(
         company: job.company,
         experienceText: job.experienceText || 'Not specified',
         location: job.location || 'Not specified',
+        ...(job.workMode && job.workMode !== 'unknown' ? { workMode: job.workMode } : {}),
         applyUrl: job.applyUrl,
         score,
         experienceEligible,
@@ -627,7 +629,9 @@ export function rankJobsForResume(
   }
 
   // Hide jobs scoring 0
-  const nonZero = ranked.filter((item) => item.recommendation.score > 0);
+  const nonZero = ranked.filter(
+    (item) => item.recommendation.score !== null && item.recommendation.score > 0
+  );
   const eligible = nonZero.filter((item) => item.recommendation.experienceEligible);
   const pool = eligible.length >= topK ? eligible : nonZero;
 
@@ -636,8 +640,10 @@ export function rankJobsForResume(
     if (a.recommendation.experienceEligible !== b.recommendation.experienceEligible) {
       return a.recommendation.experienceEligible ? -1 : 1;
     }
-    if (b.recommendation.score !== a.recommendation.score) {
-      return b.recommendation.score - a.recommendation.score;
+    const scoreA = a.recommendation.score ?? -1;
+    const scoreB = b.recommendation.score ?? -1;
+    if (scoreB !== scoreA) {
+      return scoreB - scoreA;
     }
     if (b.strongProofCount !== a.strongProofCount) {
       return b.strongProofCount - a.strongProofCount;
@@ -646,7 +652,7 @@ export function rankJobsForResume(
   });
 
   const recommendations = pool.slice(0, topK).map((item) => item.recommendation);
-  const bestScore = recommendations.length > 0 ? recommendations[0].score : 0;
+  const bestScore = recommendations.length > 0 ? (recommendations[0].score ?? 0) : 0;
   const aggregatedMissingSkills = (
     recommendations.length > 0
       ? recommendations
@@ -660,4 +666,256 @@ export function rankJobsForResume(
   );
 
   return { recommendations, upskilling };
+}
+
+export type RoleChoice = 'AI/ML' | 'Web development' | 'Data' | 'Other';
+export type LocationChoice =
+  | 'Bengaluru'
+  | 'Hyderabad'
+  | 'Anywhere in India'
+  | 'Outside India';
+export type WorkModeChoice = 'Remote' | 'Hybrid' | 'Office' | 'Any';
+
+export interface JobRefinePreferences {
+  role: RoleChoice;
+  customRole?: string;
+  location: LocationChoice;
+  workMode: WorkModeChoice;
+}
+
+export interface SavedResumeProfileSummary {
+  skills: string[];
+  experienceLevel: 'fresher' | 'early' | 'mid' | 'senior';
+  experienceYears: number;
+  projects: Array<{ name: string; summary: string; skills: string[] }>;
+}
+
+const INDIA_LOCATION_TERMS = [
+  'india',
+  'bengaluru',
+  'bangalore',
+  'hyderabad',
+  'mumbai',
+  'pune',
+  'chennai',
+  'delhi',
+  'new delhi',
+  'ncr',
+  'noida',
+  'gurgaon',
+  'gurugram',
+  'kolkata',
+  'ahmedabad',
+  'jaipur',
+  'kochi',
+  'indore',
+  'chandigarh',
+  'telangana',
+  'karnataka',
+  'maharashtra',
+  'tamil nadu',
+  'gujarat',
+  'kerala',
+];
+
+const UNKNOWN_LOCATION_VALUES = new Set([
+  '',
+  'not specified',
+  'unknown',
+  'n/a',
+  'na',
+  'tbd',
+  'remote',
+  'anywhere',
+  'global',
+]);
+
+export function getJobDedupeKey(job: {
+  applyUrl?: string | null;
+  title: string;
+  company?: string;
+}): string {
+  if (job.applyUrl) {
+    return `url:${job.applyUrl.trim().toLowerCase().replace(/\/+$/, '')}`;
+  }
+  return `tc:${normalizeForMatch(job.title)}::${normalizeForMatch(job.company ?? '')}`;
+}
+
+export function getKeywordsForRole(
+  role: RoleChoice,
+  customRole?: string
+): string[] {
+  switch (role) {
+    case 'AI/ML':
+      return ['AI', 'Machine Learning'];
+    case 'Web development':
+      return ['React', 'Full Stack'];
+    case 'Data':
+      return ['Data'];
+    case 'Other': {
+      const cleaned = (customRole ?? '').trim();
+      return cleaned ? [cleaned] : [];
+    }
+  }
+}
+
+export function matchesLocationFilter(
+  jobLocation: string,
+  choice: LocationChoice
+): boolean {
+  const norm = normalizeForMatch(jobLocation);
+  // Unknown location is NEVER a match
+  if (!norm || UNKNOWN_LOCATION_VALUES.has(norm)) {
+    return false;
+  }
+
+  const isIndia = INDIA_LOCATION_TERMS.some((term) => containsWholeTerm(norm, term));
+
+  switch (choice) {
+    case 'Bengaluru':
+      return containsWholeTerm(norm, 'bengaluru') || containsWholeTerm(norm, 'bangalore');
+    case 'Hyderabad':
+      return containsWholeTerm(norm, 'hyderabad');
+    case 'Anywhere in India':
+      return isIndia;
+    case 'Outside India':
+      return !isIndia;
+  }
+}
+
+export function matchesWorkModeFilter(
+  jobWorkMode: JobWorkMode | undefined,
+  choice: WorkModeChoice
+): boolean {
+  if (choice === 'Any') return true;
+  // Unknown work mode is NEVER a match when a specific mode is chosen
+  if (!jobWorkMode || jobWorkMode === 'unknown') return false;
+  if (choice === 'Remote') return jobWorkMode === 'remote';
+  if (choice === 'Hybrid') return jobWorkMode === 'hybrid';
+  if (choice === 'Office') return jobWorkMode === 'office';
+  return false;
+}
+
+export function refineJobsByPreferences(
+  rawJobs: ParsedJob[],
+  savedProfile: SavedResumeProfileSummary,
+  prefs: JobRefinePreferences,
+  alreadyShownKeys: Set<string>,
+  topK = 5
+): RankedJobRecommendation[] {
+  // 1. Merge & deduplicate jobs (preferring richer metadata when a job appears in both MCP searches)
+  const mergedByKey = new Map<string, ParsedJob>();
+  for (const job of rawJobs) {
+    const key = getJobDedupeKey(job);
+    const existing = mergedByKey.get(key);
+    if (!existing) {
+      mergedByKey.set(key, { ...job });
+    } else {
+      mergedByKey.set(key, {
+        ...existing,
+        company: existing.company || job.company,
+        experienceText: existing.experienceText || job.experienceText,
+        minYears: existing.minYears ?? job.minYears,
+        maxYears: existing.maxYears ?? job.maxYears,
+        location: existing.location || job.location,
+        workMode: existing.workMode !== 'unknown' ? existing.workMode : job.workMode,
+        skills: existing.skills.length >= job.skills.length ? existing.skills : job.skills,
+        applyUrl: existing.applyUrl ?? job.applyUrl,
+      });
+    }
+  }
+
+  // Build normalized skill terms from the saved resume profile
+  const savedSkillTerms = new Set<string>();
+  const savedSkillLabelByTerm = new Map<string, string>();
+  for (const skill of savedProfile.skills) {
+    for (const term of getSkillSearchTerms(skill)) {
+      savedSkillTerms.add(term);
+      if (!savedSkillLabelByTerm.has(term)) {
+        savedSkillLabelByTerm.set(term, skill);
+      }
+    }
+  }
+
+  const results: RankedJobRecommendation[] = [];
+
+  for (const [key, job] of mergedByKey.entries()) {
+    // 2. Skip jobs already shown in this chat
+    if (alreadyShownKeys.has(key)) continue;
+
+    // 3. Strict filters: experience, location, work mode (never break chosen filters; unknown is not a match)
+    if (!isExperienceEligible(savedProfile.experienceYears, job.minYears, job.maxYears)) {
+      continue;
+    }
+    if (!matchesLocationFilter(job.location, prefs.location)) {
+      continue;
+    }
+    if (!matchesWorkModeFilter(job.workMode, prefs.workMode)) {
+      continue;
+    }
+
+    // 4. Score ONLY jobs that list skills; otherwise score = null ("Not scored")
+    let score: number | null = null;
+    const matchedSkills: VerifiedSkillMatch[] = [];
+    const missingSkills: string[] = [];
+
+    if (job.skills.length > 0) {
+      for (const reqSkill of job.skills) {
+        const terms = getSkillSearchTerms(reqSkill);
+        const matchedTerm = terms.find((t) => savedSkillTerms.has(t));
+        if (matchedTerm) {
+          matchedSkills.push({
+            skill: reqSkill,
+            proofLine: `Saved resume skill: ${savedSkillLabelByTerm.get(matchedTerm) ?? reqSkill}`,
+            source: 'skills',
+          });
+        } else {
+          missingSkills.push(reqSkill);
+        }
+      }
+      score = Math.round((matchedSkills.length / job.skills.length) * 100);
+    }
+
+    const highlightType: 'experience' | 'projects' =
+      savedProfile.experienceLevel !== 'fresher' && savedProfile.experienceYears > 0
+        ? 'experience'
+        : 'projects';
+
+    const highlights =
+      score !== null && score >= 50
+        ? highlightType === 'projects' && savedProfile.projects.length > 0
+          ? savedProfile.projects.slice(0, 2).map((p) =>
+              p.summary ? `${p.name} — ${p.summary}` : p.name
+            )
+          : ['Highlight your relevant work experience and matching skills.']
+        : [];
+
+    results.push({
+      title: job.title,
+      company: job.company,
+      experienceText: job.experienceText || 'Not specified',
+      location: job.location,
+      ...(job.workMode !== 'unknown' ? { workMode: job.workMode } : {}),
+      applyUrl: job.applyUrl,
+      score,
+      experienceEligible: true,
+      matchedSkills,
+      missingSkills,
+      highlightType,
+      highlights,
+    });
+  }
+
+  // Sort: scored jobs (highest score first), then unscored jobs
+  results.sort((a, b) => {
+    const aScored = a.score !== null;
+    const bScored = b.score !== null;
+    if (aScored !== bScored) return aScored ? -1 : 1;
+    if (a.score !== null && b.score !== null && b.score !== a.score) {
+      return b.score - a.score;
+    }
+    return b.matchedSkills.length - a.matchedSkills.length;
+  });
+
+  return results.slice(0, topK);
 }

@@ -49,8 +49,9 @@ export interface RankedJobRecommendation {
   company: string;
   experienceText: string;
   location: string;
+  workMode?: 'remote' | 'hybrid' | 'office' | 'unknown';
   applyUrl: string | null;
-  score: number;
+  score: number | null;
   experienceEligible: boolean;
   matchedSkills: VerifiedSkillMatch[];
   missingSkills: string[];

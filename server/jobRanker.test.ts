@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import {
   buildUpskillingRecommendation,
+  getJobDedupeKey,
+  matchesLocationFilter,
+  matchesWorkModeFilter,
   rankJobsForResume,
+  refineJobsByPreferences,
 } from './jobRanker.js';
-import type { ParsedJob } from './mcpJobs.js';
+import { parseMcpJobsText, type ParsedJob } from './mcpJobs.js';
 import type { ResumeProfile } from './resume.js';
 
 function makeProfile(
@@ -135,6 +139,7 @@ function makeProfile(
       minYears: 0,
       maxYears: 5,
       location: 'Hyderabad',
+      workMode: 'unknown',
       skills: ['Python', 'LangChain', 'RAG', 'MCP'],
       applyUrl: 'https://alumnx.com/jobs/1',
     },
@@ -145,6 +150,7 @@ function makeProfile(
       minYears: 2,
       maxYears: 5,
       location: 'Bengaluru',
+      workMode: 'unknown',
       skills: ['Node.js', 'TypeScript', 'PostgreSQL'],
       applyUrl: 'https://alumnx.com/jobs/2',
     },
@@ -211,6 +217,7 @@ function makeProfile(
       minYears: 0,
       maxYears: 1,
       location: 'Hyderabad',
+      workMode: 'unknown',
       skills: ['Docker', 'SQL', 'Kubernetes', 'Terraform'],
       applyUrl: 'https://alumnx.com/jobs/a',
     },
@@ -222,6 +229,7 @@ function makeProfile(
       minYears: 0,
       maxYears: 1,
       location: 'Hyderabad',
+      workMode: 'unknown',
       skills: ['Python', 'React', 'GraphQL', 'Redis'],
       applyUrl: 'https://alumnx.com/jobs/b',
     },
@@ -233,6 +241,7 @@ function makeProfile(
       minYears: 0,
       maxYears: 1,
       location: 'Remote',
+      workMode: 'remote',
       skills: ['Python', 'Go', 'Kafka', 'Spark'],
       applyUrl: 'https://alumnx.com/jobs/c',
     },
@@ -244,6 +253,7 @@ function makeProfile(
       minYears: 0,
       maxYears: 1,
       location: 'Bengaluru',
+      workMode: 'unknown',
       skills: ['Rust', 'Verilog', 'RTOS'],
       applyUrl: 'https://alumnx.com/jobs/d',
     },
@@ -340,6 +350,7 @@ function makeProfile(
       minYears: 0,
       maxYears: 1,
       location: 'Hyderabad',
+      workMode: 'unknown',
       skills: ['FastAPI', 'React', 'TypeScript', 'Docker'],
       applyUrl: 'https://alumnx.com/jobs/fs1',
     },
@@ -358,6 +369,119 @@ function makeProfile(
   assert.ok(react && react.source === 'project' && react.proofLine.includes('interactive chat UI'));
   assert.ok(ts && ts.source === 'project' && ts.proofLine.includes('interactive chat UI'));
   assert.ok(docker && docker.source === 'skills' && docker.proofLine.includes('Skills:'));
+}
+
+// 7. "Not what you're looking for?" job refinement tests:
+//    - parse search_jobs_by_keyword Mode/Location/Experience without Skills
+//    - strict location & workMode filters (unknown is NEVER a match)
+//    - dedupe & exclude already-shown jobs
+//    - score ONLY jobs that list skills; otherwise score === null ("Not scored")
+//    - never return jobs that break chosen filters
+{
+  const kwText = [
+    'Here are jobs matching "AI":',
+    '',
+    '1. **AI/ML Engineer (GenAI)**',
+    '   Mode: hybrid | Location: Bengaluru, India | Experience: 1-3 yrs',
+    '   Apply: https://alumnx.com/jobs/kw1',
+    '',
+    '2. **Senior AI Architect**',
+    '   Mode: hybrid | Location: Bengaluru, India | Experience: 10+ yrs',
+    '   Apply: https://alumnx.com/jobs/kw2',
+    '',
+    '3. **AI Engineer (Unknown Mode)**',
+    '   Location: Bengaluru, India | Experience: 0-3 yrs',
+    '   Apply: https://alumnx.com/jobs/kw3',
+  ].join('\n');
+
+  const parsedKw = parseMcpJobsText(kwText);
+  assert.equal(parsedKw.length, 3);
+  assert.equal(parsedKw[0].workMode, 'hybrid');
+  assert.equal(parsedKw[2].workMode, 'unknown');
+
+  // Unknown location or mode is NEVER a match
+  assert.equal(matchesLocationFilter('', 'Bengaluru'), false);
+  assert.equal(matchesLocationFilter('Not specified', 'Anywhere in India'), false);
+  assert.equal(matchesLocationFilter('Remote', 'Outside India'), false);
+  assert.equal(matchesLocationFilter('London, UK', 'Outside India'), true);
+  assert.equal(matchesLocationFilter('Bengaluru, India', 'Outside India'), false);
+  assert.equal(matchesWorkModeFilter('unknown', 'Hybrid'), false);
+  assert.equal(matchesWorkModeFilter('unknown', 'Any'), true);
+
+  const savedProfile = {
+    skills: ['Python', 'LangChain'],
+    experienceLevel: 'early' as const,
+    experienceYears: 2,
+    projects: [],
+  };
+
+  const extraJobs: ParsedJob[] = [
+    // Duplicate of kw1 with skills added (should merge!)
+    {
+      title: 'AI/ML Engineer (GenAI)',
+      company: 'GenLabs',
+      experienceText: '1-3 yrs',
+      minYears: 1,
+      maxYears: 3,
+      location: 'Bengaluru, India',
+      workMode: 'hybrid',
+      skills: ['Python', 'LangChain', 'Docker'],
+      applyUrl: 'https://alumnx.com/jobs/kw1',
+    },
+    // Unscored job matching filters (no skills -> score === null)
+    {
+      title: 'Applied AI Developer',
+      company: 'BetaAI',
+      experienceText: '0-3 yrs',
+      minYears: 0,
+      maxYears: 3,
+      location: 'Bengaluru, India',
+      workMode: 'hybrid',
+      skills: [],
+      applyUrl: 'https://alumnx.com/jobs/kw4',
+    },
+    // Already shown job -> must be excluded
+    {
+      title: 'Already Shown AI Role',
+      company: 'OldCo',
+      experienceText: '0-3 yrs',
+      minYears: 0,
+      maxYears: 3,
+      location: 'Bengaluru, India',
+      workMode: 'hybrid',
+      skills: ['Python'],
+      applyUrl: 'https://alumnx.com/jobs/already-shown',
+    },
+  ];
+
+  const alreadyShown = new Set([
+    getJobDedupeKey({ title: 'Already Shown AI Role', applyUrl: 'https://alumnx.com/jobs/already-shown' }),
+  ]);
+
+  const refined = refineJobsByPreferences(
+    [...parsedKw, ...extraJobs],
+    savedProfile,
+    { role: 'AI/ML', location: 'Bengaluru', workMode: 'Hybrid' },
+    alreadyShown,
+    5
+  );
+
+  // kw2 excluded (10+ yrs), kw3 excluded (unknown mode), already-shown excluded, kw1 deduped & merged
+  assert.equal(refined.length, 2);
+  assert.equal(refined[0].applyUrl, 'https://alumnx.com/jobs/kw1');
+  assert.equal(refined[0].score, 67, 'Scored job with skills listed');
+  assert.equal(refined[1].applyUrl, 'https://alumnx.com/jobs/kw4');
+  assert.equal(refined[1].score, null, 'Unscored job without skills must have score === null');
+
+  // Strict no-match check: Remote in Outside India -> 0 matches (never breaks filters)
+  const noMatch = refineJobsByPreferences(
+    [...parsedKw, ...extraJobs],
+    savedProfile,
+    { role: 'AI/ML', location: 'Outside India', workMode: 'Remote' },
+    new Set(),
+    5
+  );
+  assert.equal(noMatch.length, 0, 'Must return 0 when nothing matches chosen filters');
 }
 
 console.log('ALL_JOB_RANKER_TESTS_PASSED');

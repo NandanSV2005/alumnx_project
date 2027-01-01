@@ -16,6 +16,8 @@ import {
   createUserChat,
   deleteUserChat,
   ensureUserChatExists,
+  getSavedResumeProfile,
+  getShownJobKeysInChat,
   getUserChatWithMessages,
   listUserChats,
   loadRecentHistoryWithLastBot,
@@ -41,8 +43,18 @@ import {
   combineStageUsages,
   type TokenUsage,
 } from './gemini.js';
-import { rankJobsForResume } from './jobRanker.js';
-import { searchJobsViaMcp } from './mcpJobs.js';
+import {
+  getKeywordsForRole,
+  rankJobsForResume,
+  refineJobsByPreferences,
+  type LocationChoice,
+  type RoleChoice,
+  type WorkModeChoice,
+} from './jobRanker.js';
+import {
+  searchJobsByKeywordViaMcp,
+  searchJobsViaMcp,
+} from './mcpJobs.js';
 import {
   extractResumeProfile,
   extractTextFromResume,
@@ -419,7 +431,7 @@ app.post(
       };
 
       const totalUsage = combineStageUsages(recordedStages, extractUsage.model);
-      const bestScore = recommendations.length > 0 ? recommendations[0].score : 0;
+      const bestScore = recommendations.length > 0 ? (recommendations[0].score ?? 0) : 0;
       const summaryText =
         recommendations.length > 0 && bestScore >= 50
           ? `Found ${recommendations.length} top matching job${recommendations.length === 1 ? '' : 's'} from Alumnx based on your resume (${profile.skills.length} verified skills, ${profile.experience.level} level).`
@@ -501,6 +513,187 @@ app.post(
         ...(activeChatId ? { chatId: activeChatId } : {}),
         ...(totals ? { totals } : {}),
         ...(usageToReport ? { usage: usageToReport } : {}),
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/jobs/refine',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const reqStart = performance.now();
+    const uid = req.user!.uid;
+
+    const validRoles: RoleChoice[] = ['AI/ML', 'Web development', 'Data', 'Other'];
+    const validLocations: LocationChoice[] = [
+      'Bengaluru',
+      'Hyderabad',
+      'Anywhere in India',
+      'Outside India',
+    ];
+    const validModes: WorkModeChoice[] = ['Remote', 'Hybrid', 'Office', 'Any'];
+
+    const role = req.body?.role as RoleChoice;
+    const customRole =
+      typeof req.body?.customRole === 'string' ? req.body.customRole.trim() : '';
+    const location = req.body?.location as LocationChoice;
+    const workMode = req.body?.workMode as WorkModeChoice;
+    const requestedChatId =
+      typeof req.body?.chatId === 'string' && req.body.chatId.trim().length > 0
+        ? req.body.chatId.trim()
+        : null;
+
+    if (!validRoles.includes(role)) {
+      res.status(400).json({ error: 'Please choose a valid role.' });
+      return;
+    }
+    if (role === 'Other' && !customRole) {
+      res.status(400).json({ error: 'Please enter a short role name for Other.' });
+      return;
+    }
+    if (!validLocations.includes(location)) {
+      res.status(400).json({ error: 'Please choose a valid location.' });
+      return;
+    }
+    if (!validModes.includes(workMode)) {
+      res.status(400).json({ error: 'Please choose a valid work mode.' });
+      return;
+    }
+
+    try {
+      // Load rate limit, chat check, saved resume profile, and already-shown jobs in parallel
+      const histStart = performance.now();
+      const [rateLimit, chatExists, savedProfile, shownKeys] = await Promise.all([
+        checkAndConsumeRateLimit(uid),
+        requestedChatId ? ensureUserChatExists(uid, requestedChatId) : Promise.resolve(true),
+        getSavedResumeProfile(uid),
+        requestedChatId
+          ? getShownJobKeysInChat(uid, requestedChatId)
+          : Promise.resolve(new Set<string>()),
+      ]);
+      const historyMs = Math.round(performance.now() - histStart);
+
+      if (!rateLimit.allowed) {
+        res.status(429).json({
+          error: `Rate limit reached (10 messages per minute). Please wait ${rateLimit.retryAfterSeconds}s and try again.`,
+        });
+        return;
+      }
+      if (requestedChatId && !chatExists) {
+        res.status(404).json({ error: 'Chat not found.' });
+        return;
+      }
+      if (!savedProfile) {
+        res.status(400).json({
+          error: 'No saved resume profile found. Please upload your resume first.',
+        });
+        return;
+      }
+
+      let chatId: string;
+      if (requestedChatId) {
+        chatId = requestedChatId;
+      } else {
+        const created = await createUserChat(uid);
+        chatId = created.id;
+      }
+
+      const roleLabel = role === 'Other' ? customRole : role;
+      const userSummaryText = `Looking for: ${roleLabel} · ${location} · ${workMode}`;
+
+      // Zero Gemini calls: query MCP search_jobs_by_keyword + search_jobs_by_resume using saved profile in parallel
+      const keywords = getKeywordsForRole(role, customRole);
+      const profileResumeText = [
+        `Experience: ${savedProfile.experienceYears} years (${savedProfile.experienceLevel})`,
+        savedProfile.skills.length > 0 ? `Skills: ${savedProfile.skills.join(', ')}` : '',
+        savedProfile.projects.length > 0
+          ? `Projects: ${savedProfile.projects.map((p) => `${p.name} ${p.summary}`).join('; ')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const mcpStart = performance.now();
+      const [userMessage, resumeJobs, ...keywordJobLists] = await Promise.all([
+        saveUserMessage(uid, chatId, userSummaryText),
+        profileResumeText
+          ? searchJobsViaMcp(profileResumeText, 15).catch(() => [])
+          : Promise.resolve([]),
+        ...keywords.map((kw) => searchJobsByKeywordViaMcp(kw, 15)),
+      ]);
+      const mcpMs = Math.round(performance.now() - mcpStart);
+
+      const combinedJobs = [...keywordJobLists.flat(), ...resumeJobs];
+
+      const searchStart = performance.now();
+      const recommendations = refineJobsByPreferences(
+        combinedJobs,
+        savedProfile,
+        { role, customRole, location, workMode },
+        shownKeys,
+        5
+      );
+      const searchMs = Math.round(performance.now() - searchStart);
+
+      const noMatches = recommendations.length === 0;
+      const botText = noMatches
+        ? `No matching jobs found for ${roleLabel} in ${location} (${workMode}) that fit your experience and haven't already been shown. You can change an answer below to try different preferences.`
+        : `Found ${recommendations.length} new job${recommendations.length === 1 ? '' : 's'} matching ${roleLabel} · ${location} · ${workMode}:`;
+
+      const zeroUsage: TokenUsage = {
+        stage: 'total',
+        model: process.env.GEMINI_MODEL?.trim() || 'none',
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+      };
+
+      const saveStart = performance.now();
+      const { message: botMessage, chat } = await saveJobRecommendationMessage(
+        uid,
+        chatId,
+        {
+          text: botText,
+          jobRecommendations: recommendations,
+          upskilling: null,
+          stages: [],
+          usage: zeroUsage,
+          intent: 'job_refine',
+        }
+      );
+      const saveMs = Math.round(performance.now() - saveStart);
+      const totalMs = Math.round(performance.now() - reqStart) + (req.authMs ?? 0);
+
+      console.log('[TIMING]', {
+        route: '/api/jobs/refine',
+        authMs: req.authMs ?? 0,
+        historyMs,
+        routerMs: 0,
+        searchMs,
+        answerMs: 0,
+        mcpMs,
+        saveMs,
+        totalMs,
+      });
+
+      res.json({
+        chatId,
+        chat,
+        userMessage,
+        botMessage,
+        jobRecommendations: recommendations,
+        noMatches,
+      });
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: 'Failed to refine job recommendations. Please try again.',
       });
     }
   }

@@ -2,7 +2,16 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ChatServiceError } from './gemini.js';
 
-const ALLOWED_TOOL_NAME = 'search_jobs_by_resume';
+const ALLOWED_RESUME_TOOL = 'search_jobs_by_resume';
+const ALLOWED_KEYWORD_TOOL = 'search_jobs_by_keyword';
+
+// Hard allowlist: ONLY these two read-only search tools may ever be called (never post_job)
+const ALLOWED_MCP_TOOLS = new Set<string>([
+  ALLOWED_RESUME_TOOL,
+  ALLOWED_KEYWORD_TOOL,
+]);
+
+export type JobWorkMode = 'remote' | 'hybrid' | 'office' | 'unknown';
 
 export interface ParsedJob {
   title: string;
@@ -11,6 +20,7 @@ export interface ParsedJob {
   minYears: number | null;
   maxYears: number | null;
   location: string;
+  workMode: JobWorkMode;
   skills: string[];
   applyUrl: string | null;
 }
@@ -44,6 +54,15 @@ export function parseExperienceRange(
   }
 
   return { minYears: null, maxYears: null };
+}
+
+export function parseWorkMode(raw: string): JobWorkMode {
+  const lower = raw.toLowerCase().trim();
+  if (!lower) return 'unknown';
+  if (/\b(remote|work\s+from\s+home|wfh)\b/.test(lower)) return 'remote';
+  if (/\bhybrid\b/.test(lower)) return 'hybrid';
+  if (/\b(office|on[\s-]?site|in[\s-]?office|wfo)\b/.test(lower)) return 'office';
+  return 'unknown';
 }
 
 function extractSafeHttpsUrl(raw: string): string | null {
@@ -82,6 +101,7 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
           const experienceText = String(j.experience ?? j.experienceText ?? '').trim();
           const { minYears, maxYears } = parseExperienceRange(experienceText);
           const location = String(j.location ?? '').trim();
+          const workMode = parseWorkMode(String(j.workMode ?? j.mode ?? ''));
           const skills = Array.isArray(j.skills)
             ? j.skills.map((s) => String(s).trim()).filter(Boolean)
             : typeof j.skills === 'string'
@@ -95,6 +115,7 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
             minYears,
             maxYears,
             location,
+            workMode,
             skills,
             applyUrl,
           });
@@ -106,9 +127,9 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
     }
   }
 
-  // Parse numbered plain-text / markdown blocks:
-  // 1. **Title** at Company
-  //    Experience: ... | Location: ... | Skills: ...
+  // Parse numbered plain-text / markdown blocks from search_jobs_by_resume or search_jobs_by_keyword:
+  // 1. **Title** at Company  (or just: 1. **Title**)
+  //    Mode: hybrid | Location: Bengaluru, India | Experience: 5+ yrs | Skills: ...
   //    Apply: https://...
   const blocks = trimmed.split(/\n(?=\s*\d+\.\s+)/);
   const jobs: ParsedJob[] = [];
@@ -135,6 +156,7 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
 
     let experienceText = '';
     let location = '';
+    let workMode: JobWorkMode = 'unknown';
     let skills: string[] = [];
     let applyUrl: string | null = null;
 
@@ -142,6 +164,11 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
       if (/^apply\s*:/i.test(line) || /https:\/\//i.test(line)) {
         const url = extractSafeHttpsUrl(line);
         if (url && !applyUrl) applyUrl = url;
+      }
+
+      const modeMatch = line.match(/(?:Work\s*)?Mode\s*:\s*([^|\n]+)/i);
+      if (modeMatch && workMode === 'unknown') {
+        workMode = parseWorkMode(modeMatch[1]);
       }
 
       const expMatch = line.match(/Experience\s*:\s*([^|\n]+)/i);
@@ -156,8 +183,9 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
 
       const skillsMatch = line.match(/Skills\s*:\s*([^\n]+)/i);
       if (skillsMatch && skills.length === 0) {
-        // Stop before another labeled field if pipe-delimited
-        const rawSkills = skillsMatch[1].split(/\s*\|\s*(?:Apply|Location|Experience)\s*:/i)[0];
+        const rawSkills = skillsMatch[1].split(
+          /\s*\|\s*(?:Apply|Location|Experience|Mode|Work\s*Mode)\s*:/i
+        )[0];
         skills = rawSkills
           .split(',')
           .map((s) => s.trim())
@@ -174,6 +202,7 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
       minYears,
       maxYears,
       location,
+      workMode,
       skills,
       applyUrl,
     });
@@ -182,17 +211,89 @@ export function parseMcpJobsText(text: string): ParsedJob[] {
   return jobs;
 }
 
-interface CachedToolSchema {
-  resumeParam: string;
-  topNParam: string | null;
+interface CachedSchemas {
+  urlKey: string;
+  resumeTool: { resumeParam: string; topNParam: string | null } | null;
+  keywordTool: { keywordParam: string; topNParam: string | null } | null;
 }
 
-let cachedSchema: { urlKey: string; schema: CachedToolSchema } | null = null;
+let cachedSchemas: CachedSchemas | null = null;
 
-export async function searchJobsViaMcp(
-  scrubbedResumeText: string,
-  topN = 15
+async function discoverAllowedSchemas(
+  client: Client,
+  mcpUrlRaw: string
+): Promise<CachedSchemas> {
+  if (cachedSchemas && cachedSchemas.urlKey === mcpUrlRaw) {
+    return cachedSchemas;
+  }
+
+  const toolsResult = await client.listTools();
+
+  const extractProps = (toolName: string): Record<string, unknown> | null => {
+    const tool = toolsResult.tools.find((t) => t.name === toolName);
+    if (!tool) return null;
+    if (
+      tool.inputSchema &&
+      typeof tool.inputSchema === 'object' &&
+      'properties' in tool.inputSchema &&
+      tool.inputSchema.properties &&
+      typeof tool.inputSchema.properties === 'object'
+    ) {
+      return tool.inputSchema.properties as Record<string, unknown>;
+    }
+    return {};
+  };
+
+  const resumeProps = extractProps(ALLOWED_RESUME_TOOL);
+  const keywordProps = extractProps(ALLOWED_KEYWORD_TOOL);
+
+  cachedSchemas = {
+    urlKey: mcpUrlRaw,
+    resumeTool: resumeProps
+      ? {
+          resumeParam:
+            'resumeText' in resumeProps
+              ? 'resumeText'
+              : 'resume' in resumeProps
+                ? 'resume'
+                : 'resumeText',
+          topNParam:
+            'topN' in resumeProps
+              ? 'topN'
+              : 'limit' in resumeProps
+                ? 'limit'
+                : null,
+        }
+      : null,
+    keywordTool: keywordProps
+      ? {
+          keywordParam:
+            'keyword' in keywordProps
+              ? 'keyword'
+              : 'query' in keywordProps
+                ? 'query'
+                : 'keyword',
+          topNParam:
+            'topN' in keywordProps
+              ? 'topN'
+              : 'limit' in keywordProps
+                ? 'limit'
+                : null,
+        }
+      : null,
+  };
+
+  return cachedSchemas;
+}
+
+async function callAllowedMcpTool(
+  toolName: typeof ALLOWED_RESUME_TOOL | typeof ALLOWED_KEYWORD_TOOL,
+  buildArgs: (schemas: CachedSchemas) => Record<string, unknown>
 ): Promise<ParsedJob[]> {
+  if (!ALLOWED_MCP_TOOLS.has(toolName)) {
+    throw new ChatServiceError(403, 'Requested MCP tool is not allowed.');
+  }
+
   const mcpUrlRaw = process.env.ALUMNX_MCP_URL?.trim();
   if (!mcpUrlRaw) {
     throw new ChatServiceError(
@@ -216,56 +317,11 @@ export async function searchJobsViaMcp(
 
   try {
     await client.connect(transport);
+    const schemas = await discoverAllowedSchemas(client, mcpUrlRaw);
+    const args = buildArgs(schemas);
 
-    // Call listTools first on cold start and cache the discovered schema for warm reuse
-    let schema: CachedToolSchema;
-    if (cachedSchema && cachedSchema.urlKey === mcpUrlRaw) {
-      schema = cachedSchema.schema;
-    } else {
-      const toolsResult = await client.listTools();
-      const targetTool = toolsResult.tools.find((t) => t.name === ALLOWED_TOOL_NAME);
-
-      if (!targetTool) {
-        throw new ChatServiceError(
-          502,
-          'The job search service does not expose search_jobs_by_resume.'
-        );
-      }
-
-      const schemaProps =
-        targetTool.inputSchema &&
-        typeof targetTool.inputSchema === 'object' &&
-        'properties' in targetTool.inputSchema &&
-        targetTool.inputSchema.properties &&
-        typeof targetTool.inputSchema.properties === 'object'
-          ? (targetTool.inputSchema.properties as Record<string, unknown>)
-          : {};
-
-      schema = {
-        resumeParam:
-          'resumeText' in schemaProps
-            ? 'resumeText'
-            : 'resume' in schemaProps
-              ? 'resume'
-              : 'resumeText',
-        topNParam:
-          'topN' in schemaProps
-            ? 'topN'
-            : 'limit' in schemaProps
-              ? 'limit'
-              : null,
-      };
-      cachedSchema = { urlKey: mcpUrlRaw, schema };
-    }
-
-    const args: Record<string, unknown> = {
-      [schema.resumeParam]: scrubbedResumeText.slice(0, 12_000),
-      ...(schema.topNParam ? { [schema.topNParam]: topN } : {}),
-    };
-
-    // Hard allowlist: ONLY search_jobs_by_resume is ever invoked (never post_job)
     const callResult = await client.callTool({
-      name: ALLOWED_TOOL_NAME,
+      name: toolName,
       arguments: args,
     });
 
@@ -288,7 +344,7 @@ export async function searchJobsViaMcp(
     const parsedJobs = parseMcpJobsText(combinedText);
 
     // Log ONLY the response shape — never the resume text or MCP URL
-    console.log('[MCP] search_jobs_by_resume response shape:', {
+    console.log(`[MCP] ${toolName} response shape:`, {
       resultKeys: Object.keys(callResult),
       contentBlockCount: contentBlocks.length,
       blockTypes: contentBlocks.map((b) =>
@@ -308,4 +364,42 @@ export async function searchJobsViaMcp(
   } finally {
     await client.close().catch(() => {});
   }
+}
+
+export async function searchJobsViaMcp(
+  scrubbedResumeText: string,
+  topN = 15
+): Promise<ParsedJob[]> {
+  return callAllowedMcpTool(ALLOWED_RESUME_TOOL, (schemas) => {
+    if (!schemas.resumeTool) {
+      throw new ChatServiceError(
+        502,
+        'The job search service does not expose search_jobs_by_resume.'
+      );
+    }
+    return {
+      [schemas.resumeTool.resumeParam]: scrubbedResumeText.slice(0, 12_000),
+      ...(schemas.resumeTool.topNParam ? { [schemas.resumeTool.topNParam]: topN } : {}),
+    };
+  });
+}
+
+export async function searchJobsByKeywordViaMcp(
+  keyword: string,
+  topN = 15
+): Promise<ParsedJob[]> {
+  const cleaned = keyword.trim();
+  if (!cleaned) return [];
+  return callAllowedMcpTool(ALLOWED_KEYWORD_TOOL, (schemas) => {
+    if (!schemas.keywordTool) {
+      throw new ChatServiceError(
+        502,
+        'The job search service does not expose search_jobs_by_keyword.'
+      );
+    }
+    return {
+      [schemas.keywordTool.keywordParam]: cleaned,
+      ...(schemas.keywordTool.topNParam ? { [schemas.keywordTool.topNParam]: topN } : {}),
+    };
+  });
 }

@@ -5,9 +5,11 @@ import type {
   SourceCitation,
   TokenUsage,
 } from './gemini.js';
-import type {
-  RankedJobRecommendation,
-  UpskillingRecommendation,
+import {
+  getJobDedupeKey,
+  type RankedJobRecommendation,
+  type SavedResumeProfileSummary,
+  type UpskillingRecommendation,
 } from './jobRanker.js';
 import type { ResumeProfile } from './resume.js';
 
@@ -620,29 +622,31 @@ export async function saveJobRecommendationMessage(
   chatId: string,
   payload: {
     text: string;
-    resumeSummary: ResumeSummary;
+    resumeSummary?: ResumeSummary;
     jobRecommendations: RankedJobRecommendation[];
     upskilling: UpskillingRecommendation | null;
     stages: TokenUsage[];
     usage: TokenUsage;
+    intent?: string;
   }
 ): Promise<{ message: StoredMessage; chat: ChatSummary }> {
   const now = Date.now();
   const msgRef = chatMessagesCollection(uid, chatId).doc();
   const cRef = chatDocRef(uid, chatId);
   const db = getAdminDb();
+  const intent = payload.intent ?? 'resume_job_match';
 
   const storedMessage: StoredMessage = {
     id: msgRef.id,
     sender: 'bot',
     text: payload.text,
     createdAt: now,
-    resumeSummary: payload.resumeSummary,
+    ...(payload.resumeSummary ? { resumeSummary: payload.resumeSummary } : {}),
     jobRecommendations: payload.jobRecommendations,
     ...(payload.upskilling ? { upskilling: payload.upskilling } : {}),
     stages: payload.stages,
     usage: payload.usage,
-    intent: 'resume_job_match',
+    intent,
     questionType: 'other',
     sentiment: 'neutral',
   };
@@ -660,18 +664,21 @@ export async function saveJobRecommendationMessage(
     const chatSnap = await tx.get(cRef);
     const data = chatSnap.data() ?? {};
     const prevTotals = parseTotals(data.totals);
-    const nextTotals = addUsageToTotals(prevTotals, payload.usage);
+    const nextTotals =
+      payload.usage.totalTokens > 0
+        ? addUsageToTotals(prevTotals, payload.usage)
+        : prevTotals;
 
     tx.set(msgRef, {
       sender: 'bot',
       text: payload.text,
       createdAt: now,
-      resumeSummary: payload.resumeSummary,
+      ...(payload.resumeSummary ? { resumeSummary: payload.resumeSummary } : {}),
       jobRecommendations: payload.jobRecommendations,
       ...(payload.upskilling ? { upskilling: payload.upskilling } : {}),
       stages: payload.stages,
       usage: payload.usage,
-      intent: 'resume_job_match',
+      intent,
       questionType: 'other',
       sentiment: 'neutral',
     });
@@ -697,6 +704,74 @@ export async function saveJobRecommendationMessage(
   });
 
   return { message: storedMessage, chat: updatedChat };
+}
+
+export async function getSavedResumeProfile(
+  uid: string
+): Promise<SavedResumeProfileSummary | null> {
+  const db = getAdminDb();
+  const snap = await db
+    .collection('users')
+    .doc(uid)
+    .collection('resumeProfile')
+    .doc('latest')
+    .get();
+
+  if (!snap.exists) return null;
+  const data = snap.data() ?? {};
+
+  const skills = Array.isArray(data.skills)
+    ? data.skills.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    : [];
+  const rawLevel = data.experienceLevel;
+  const experienceLevel: 'fresher' | 'early' | 'mid' | 'senior' =
+    rawLevel === 'fresher' ||
+    rawLevel === 'early' ||
+    rawLevel === 'mid' ||
+    rawLevel === 'senior'
+      ? rawLevel
+      : 'fresher';
+  const experienceYears =
+    typeof data.experienceYears === 'number' && Number.isFinite(data.experienceYears)
+      ? data.experienceYears
+      : 0;
+  const projects = Array.isArray(data.projects)
+    ? data.projects
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+        .map((p) => ({
+          name: typeof p.name === 'string' ? p.name : '',
+          summary: typeof p.summary === 'string' ? p.summary : '',
+          skills: Array.isArray(p.skills)
+            ? p.skills.filter((sk): sk is string => typeof sk === 'string')
+            : [],
+        }))
+        .filter((p) => p.name.length > 0)
+    : [];
+
+  return {
+    skills,
+    experienceLevel,
+    experienceYears,
+    projects,
+  };
+}
+
+export async function getShownJobKeysInChat(
+  uid: string,
+  chatId: string
+): Promise<Set<string>> {
+  const keys = new Set<string>();
+  const snap = await chatMessagesCollection(uid, chatId).get();
+  for (const doc of snap.docs) {
+    const data = doc.data();
+    if (!Array.isArray(data.jobRecommendations)) continue;
+    for (const job of data.jobRecommendations as RankedJobRecommendation[]) {
+      if (job && typeof job.title === 'string') {
+        keys.add(getJobDedupeKey(job));
+      }
+    }
+  }
+  return keys;
 }
 
 export async function updatePreviousBotReactionSentiment(
