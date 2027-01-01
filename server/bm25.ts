@@ -13,6 +13,31 @@ const STOP_WORDS = new Set([
 const K1 = 1.5;
 const B = 0.75;
 
+function stemToken(token: string): string {
+  if (token.length <= 3) return token;
+  if (token.endsWith('ies') && token.length > 4) {
+    return `${token.slice(0, -3)}y`;
+  }
+  if (
+    token.endsWith('sses') ||
+    token.endsWith('shes') ||
+    token.endsWith('ches') ||
+    token.endsWith('xes')
+  ) {
+    return token.slice(0, -2);
+  }
+  if (token.endsWith('ing') && token.length > 5) {
+    return token.slice(0, -3);
+  }
+  if (token.endsWith('ed') && token.length > 4) {
+    return token.slice(0, -2);
+  }
+  if (token.endsWith('s') && !token.endsWith('ss') && !token.endsWith('us') && !token.endsWith('is')) {
+    return token.slice(0, -1);
+  }
+  return token;
+}
+
 export function tokenizeForBm25(text: string): string[] {
   return text
     .toLowerCase()
@@ -20,7 +45,8 @@ export function tokenizeForBm25(text: string): string[] {
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .split(/\s+/)
-    .filter((token) => token.length > 1 && !STOP_WORDS.has(token));
+    .filter((token) => (token.length > 1 || /^\d$/.test(token)) && !STOP_WORDS.has(token))
+    .map(stemToken);
 }
 
 interface IndexedChunk {
@@ -59,17 +85,22 @@ export interface RetrievedChunk {
   score: number;
 }
 
-export function searchChunksBM25(query: string, topK = 4): RetrievedChunk[] {
+export function searchChunksBM25(query: string, topK = 5): RetrievedChunk[] {
   const queryTerms = tokenizeForBm25(query);
   if (queryTerms.length === 0) return [];
 
-  const uniqueTerms = Array.from(new Set(queryTerms));
+  // Count query term weights (capped at 3) so terms appearing in both the user's message and router keywords carry more weight
+  const queryTermWeights = new Map<string, number>();
+  for (const term of queryTerms) {
+    queryTermWeights.set(term, Math.min(3, (queryTermWeights.get(term) ?? 0) + 1));
+  }
+
   const scored: RetrievedChunk[] = [];
 
   for (const doc of INDEXED_CHUNKS) {
     let score = 0;
 
-    for (const term of uniqueTerms) {
+    for (const [term, qWeight] of queryTermWeights.entries()) {
       const tf = doc.termFreqs.get(term) ?? 0;
       if (tf === 0) continue;
 
@@ -77,7 +108,7 @@ export function searchChunksBM25(query: string, topK = 4): RetrievedChunk[] {
       const idf = Math.log(1 + (DOC_COUNT - df + 0.5) / (df + 0.5));
       const numerator = tf * (K1 + 1);
       const denominator = tf + K1 * (1 - B + B * (doc.length / AVG_DOC_LEN));
-      score += idf * (numerator / denominator);
+      score += qWeight * idf * (numerator / denominator);
     }
 
     if (score > 0) {

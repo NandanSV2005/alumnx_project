@@ -8,7 +8,7 @@ export const FALLBACK_ANSWER =
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const MAX_HISTORY_MESSAGES = 8;
-const TOP_K_CHUNKS = 4;
+const TOP_K_CHUNKS = 5;
 const MAX_RETRIES = 2;
 const RETRY_DELAYS_MS = [1500, 3000];
 
@@ -88,6 +88,7 @@ export function normalizeForMatch(text: string): string {
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
     .replace(/[–—]/g, '-')
+    .replace(/\|/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
@@ -143,49 +144,79 @@ export function verifySources(
     const rawQuote = typeof candidate.quote === 'string' ? candidate.quote.trim() : '';
     if (rawQuote.length < 4) continue;
 
-    const normalizedQuote = normalizeForMatch(rawQuote);
-    if (normalizedQuote.length < 4) continue;
+    // Try the full quote first; if multi-line or pipe-table row, also check individual verbatim segments (>= 15 chars)
+    // and keep ONLY the exact verbatim snippet that actually exists in the Knowledge Base.
+    const candidateQuotes = [rawQuote];
+    if (rawQuote.includes('\n')) {
+      for (const line of rawQuote.split('\n')) {
+        const trimmedLine = line.trim();
+        if (trimmedLine.length >= 15) {
+          candidateQuotes.push(trimmedLine);
+        }
+      }
+    }
+    if (rawQuote.includes('|')) {
+      for (const seg of rawQuote.split('|')) {
+        const trimmedSeg = seg.trim();
+        if (trimmedSeg.length >= 15) {
+          candidateQuotes.push(trimmedSeg);
+        }
+      }
+    }
 
-    let verifiedPage: number | null = null;
     const requestedPage =
       typeof candidate.page === 'number' && Number.isInteger(candidate.page)
         ? candidate.page
         : null;
 
-    if (requestedPage !== null) {
-      const pageContent = scopePageIndex.get(requestedPage) ?? PAGE_INDEX.get(requestedPage);
-      if (pageContent && pageContent.includes(normalizedQuote)) {
-        verifiedPage = requestedPage;
-      }
-    }
+    let verifiedPage: number | null = null;
+    let verifiedQuote: string | null = null;
 
-    if (verifiedPage === null && normalizedScope.includes(normalizedQuote)) {
-      for (const [pageNum, pageContent] of scopePageIndex.entries()) {
-        if (pageContent.includes(normalizedQuote)) {
-          verifiedPage = pageNum;
+    for (const qCandidate of candidateQuotes) {
+      const normalizedQuote = normalizeForMatch(qCandidate);
+      if (normalizedQuote.length < 4) continue;
+
+      if (requestedPage !== null) {
+        const pageContent = scopePageIndex.get(requestedPage) ?? PAGE_INDEX.get(requestedPage);
+        if (pageContent && pageContent.includes(normalizedQuote)) {
+          verifiedPage = requestedPage;
+          verifiedQuote = qCandidate;
           break;
         }
       }
-    }
 
-    if (verifiedPage === null && NORMALIZED_KB.includes(normalizedQuote)) {
-      for (const [pageNum, pageContent] of PAGE_INDEX.entries()) {
-        if (pageContent.includes(normalizedQuote)) {
-          verifiedPage = pageNum;
-          break;
+      if (normalizedScope.includes(normalizedQuote)) {
+        for (const [pageNum, pageContent] of scopePageIndex.entries()) {
+          if (pageContent.includes(normalizedQuote)) {
+            verifiedPage = pageNum;
+            verifiedQuote = qCandidate;
+            break;
+          }
         }
+        if (verifiedPage !== null) break;
+      }
+
+      if (NORMALIZED_KB.includes(normalizedQuote)) {
+        for (const [pageNum, pageContent] of PAGE_INDEX.entries()) {
+          if (pageContent.includes(normalizedQuote)) {
+            verifiedPage = pageNum;
+            verifiedQuote = qCandidate;
+            break;
+          }
+        }
+        if (verifiedPage !== null) break;
       }
     }
 
-    if (verifiedPage === null) continue;
+    if (verifiedPage === null || !verifiedQuote) continue;
 
-    const dedupeKey = `${verifiedPage}:${normalizedQuote}`;
+    const dedupeKey = `${verifiedPage}:${normalizeForMatch(verifiedQuote)}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
     verified.push({
       page: verifiedPage,
-      quote: rawQuote,
+      quote: verifiedQuote,
     });
   }
 
@@ -502,8 +533,10 @@ STRICT RULES — NEVER BREAK THESE:
 3. For any factual question answered from the <KNOWLEDGE_EXCERPTS>:
    - Set "found": true and "isGreetingOrThanks": false.
    - Provide 1 to 3 items in "sources".
-   - Every "quote" MUST be copied VERBATIM (exact wording) from the <KNOWLEDGE_EXCERPTS>, and "page" MUST be the exact page number from the "--- Page N ---" header above that quote.
+   - Every "quote" MUST be a single contiguous verbatim substring (one sentence or one table row, without combining separate headers or skipping lines) copied directly from <KNOWLEDGE_EXCERPTS>, and "page" MUST be the exact page number from the "--- Page N ---" header above that quote.
    - Keep answers clear, concise, and faithful to the exact facts, numbers, dates, and fees in the excerpts.
+   - Check ALL provided excerpts before answering, and prefer specific details (exact numbers, eligibility rules, and exact dates) over general summaries.
+   - If the user states a wrong fact or assumption, say clearly that it is wrong (e.g., "No, that is not correct."), and then give the exact correct fact from the <KNOWLEDGE_EXCERPTS>.
 4. If the answer is NOT in the <KNOWLEDGE_EXCERPTS>, set "found": false, "isGreetingOrThanks": false, "sources": [], and "answer": "${FALLBACK_ANSWER}".
 5. ONLY if the user's message is a simple greeting or thank-you (like "hi", "hello", "thanks", "bye") with no question:
    - Set "found": true, "isGreetingOrThanks": true, "sources": [], and write a short friendly reply.

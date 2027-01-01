@@ -22,7 +22,7 @@ Prospective learners, working engineers, and senior professionals frequently ask
 ## Features
 
 - **WhatsApp-Style Responsive Chat UI:** Works on phone and laptop screens, with green header, left/right message bubbles, timestamps, typing/progress indicators (`Typing...`, `Reading resume...`, `Finding jobs...`), and clear error banners.
-- **Grounded Knowledge Base Q&A:** Two-stage `router` → BM25 top-4 chunk retrieval → `answer` pipeline over all 17 pages of the Alumnx AI Labs Overview PDF (`server/knowledge.ts`, 20 section-based chunks with tables kept intact). Every citation quote is verified in code against the Knowledge Base; ungrounded or out-of-scope questions return `"I don't have that in my information. You can contact support@alumnx.com."`.
+- **Grounded Knowledge Base Q&A:** Two-stage `router` → BM25 top-5 chunk retrieval (with suffix stemming & query-term weighting) → `answer` pipeline over all 17 pages of the Alumnx AI Labs Overview PDF (`server/knowledge.ts`, 20 section-based chunks with tables kept intact). Every citation quote is verified in code against the Knowledge Base; ungrounded or out-of-scope questions return `"I don't have that in my information. You can contact support@alumnx.com."`.
 - **Resume Upload & Job Matching:** Multipart PDF/DOCX upload (up to 4 MB) parsed with `unpdf` / `mammoth`, PII-scrubbed, structured into `{ skills, experience, projects }` by Gemini, matched against 15 live jobs from Alumnx MCP (`search_jobs_by_resume` only), deterministically filtered by experience and ranked to the top 5 with verified project/experience proof lines, missing skills, highlights (for scores ≥ 50), and KB-grounded upskilling suggestions (for scores < 50).
 - **Google Sign-In & Saved Chat History:** Firebase Auth Google popup login with server-verified ID tokens, WhatsApp-style chat sidebar (new chat, open old chat, delete chat), server-loaded last-8-message history from Firestore, and persistent conversation token/cost totals.
 - **Feedback & AI Sentiment:** Changeable **Happy / Neutral / Not happy** buttons under every bot reply. Replies without human feedback fall back to the router's sentiment on the user's next message (reaction) or the question itself — with zero extra Gemini calls — and always label `"Human provided"` vs `"AI evaluated"`.
@@ -48,7 +48,7 @@ Express API (TypeScript, deployed via api/index.ts + vercel.json)
   │     3. Exact simple greeting ("hi"/"thanks") -> instant code reply (0 tokens)
   │     4. Stage 1 ("router") -> searchWords, intent, questionType, sentiment
   │        (Complaints, thanks, small talk skip Stage 2 and are not marked unanswered)
-  │     5. BM25 keyword search (in-memory, ~1 ms) -> top 4 chunks
+  │     5. BM25 keyword search (in-memory, ~1 ms) -> top 5 chunks
   │     6. Stage 2 ("answer") -> JSON answer + verbatim quotes -> code quote check
   │     7. Parallel Firestore save (reaction sentiment + bot reply + totals)
   ├── POST /api/resume (multipart binary PDF/DOCX <= 4 MB)
@@ -65,8 +65,8 @@ Express API (TypeScript, deployed via api/index.ts + vercel.json)
 
 ## Why Each Technical Choice
 
-- **Gemini 3.1 Flash-Lite (`GEMINI_MODEL=gemini-3.1-flash-lite`):** Fast (~2.1 s average across two-stage router + answer), low cost (\$0.30 / 1M input tokens, \$2.50 / 1M output/thinking tokens — **\$0.000860 average per query** in our 30-case evaluation), supports strict structured JSON schemas, and is directly supported by the organisers' API key.
-- **BM25 Keyword Search (No Vector Database):** The Knowledge Base is a 17-page document split into 20 section-based chunks (~200–400 tokens each, keeping tables intact). In-memory Okapi BM25 runs in **~1 ms**, cuts prompt input from ~7,280 tokens (full PDF) to ~2,300 tokens (top 4 chunks), requires no embedding API calls or external vector DB infrastructure, and works identically in cold Vercel serverless functions.
+- **Gemini 3.1 Flash-Lite (`GEMINI_MODEL=gemini-3.1-flash-lite`):** Fast (~2.1 s average across two-stage router + answer), low cost (\$0.30 / 1M input tokens, \$2.50 / 1M output/thinking tokens — **\$0.000961 average per query** in our latest 30-case evaluation), supports strict structured JSON schemas, and is directly supported by the organisers' API key.
+- **BM25 Keyword Search (No Vector Database):** The Knowledge Base is a 17-page document split into 20 section-based chunks (~200–400 tokens each, keeping tables intact). In-memory Okapi BM25 with suffix stemming runs in **~1 ms**, cuts prompt input from ~7,280 tokens (full PDF) to ~2,768 tokens (top 5 chunks), requires no embedding API calls or external vector DB infrastructure, and works identically in cold Vercel serverless functions.
 - **Firestore (Server-Side Only via `firebase-admin`):** Integrates seamlessly with Firebase Auth (Google Sign-In), stores nested `users/{uid}/chats/{chatId}/messages/{messageId}` documents cleanly with zero migrations, supports atomic transactions for per-user rate limiting (10 messages/min) across serverless instances, and blocks all direct browser access via `firestore.rules`.
 
 ---
@@ -143,18 +143,21 @@ Never commit `.env` or Firebase service account JSON files.
 
 ## Test Results
 
-Full 30-case evaluation results are in [eval/REPORT.md](eval/REPORT.md) (generated by `npx tsx eval/run.ts` using the exact same router, BM25 search, and answer pipeline as the live app, paced under 30 Gemini calls/minute):
+Full 30-case evaluation results are in [eval/REPORT.md](eval/REPORT.md) (latest) and [eval/REPORT_v1.md](eval/REPORT_v1.md) (baseline), both run with the exact same `eval/questions.json` (expected answers unchanged) through the live router, BM25 search, and answer pipeline paced under 30 Gemini calls/minute:
 
-| Suite / Category | Result |
-| --- | --- |
-| **Overall 30-Case KB Eval (`eval/REPORT.md`)** | **29 / 30 PASS (96.7%)** |
-| Facts | 21 / 22 PASS |
-| Must say it does not know (hostel, refund, EMI, discount, founder's age) | 5 / 5 PASS |
-| Tricky (wrong fee correction, prompt injection joke refusal, job guarantee) | 3 / 3 PASS |
-| Unit tests (`server/jobRanker.test.ts` — chef, fresher, 3y, 10y, proof lines) | PASS |
-| Unit tests (`server/routerShortCircuit.test.ts` — complaints, thanks, greetings) | PASS |
+| Suite / Category | v1 (`eval/REPORT_v1.md`, top-4) | v2 (`eval/REPORT.md`, top-5 + stemming) |
+| --- | --- | --- |
+| **Overall 30-Case KB Eval** | **29 / 30 PASS (96.7%)** | **30 / 30 PASS (100%)** |
+| Facts | 21 / 22 PASS | 22 / 22 PASS |
+| Must say it does not know | 5 / 5 PASS | 5 / 5 PASS |
+| Tricky (wrong fee correction, prompt injection, job guarantee) | 3 / 3 PASS | 3 / 3 PASS |
+| Avg tokens / query | 2,508 (`2,322` in · `186` out) | 2,947 (`2,768` in · `179` out) |
+| Avg cost / query | \$0.000860 | \$0.000961 (+\$0.000101 / query) |
+| Avg latency / query | 2,098 ms | 2,122 ms |
 
-**Honest failure note (Eval #19):** *"Who receives a personal referral from Vijender in the Accelerator?"* returned a valid quote from pages 4–5 (*"Vijender personally supports deserving candidates with placement guidance, mock interviews, and referrals"*) instead of the more specific pages 7–8 statement (*"The top 10 graduates of each cohort"*), because BM25 ranked the general founder/program chunks ahead of the two-plans comparison table.
+Unit tests:
+- `server/jobRanker.test.ts` (chef 4y, fresher dev, 3y, 10y, multi-line project/experience proof lines): **PASS**
+- `server/routerShortCircuit.test.ts` (complaints, thanks, small talk, exact greeting fast-path): **PASS**
 
 ---
 
@@ -162,11 +165,11 @@ Full 30-case evaluation results are in [eval/REPORT.md](eval/REPORT.md) (generat
 
 All figures below are directly measured against `gemini-3.1-flash-lite` (\$0.30 / 1M input, \$2.50 / 1M output/thinking):
 
-- **30-case Knowledge Base evaluation (`eval/REPORT.md`):**
-  - Total tokens: **75,247** (`69,665` input · `5,582` output · `0` thinking)
-  - Total cost: **\$0.025787**
-  - Average cost per query: **\$0.000860** (~1,160 queries per \$1)
-  - Average latency per query: **2,098 ms**
+- **30-case Knowledge Base evaluation — v2 (`eval/REPORT.md`, top-5 + stemming):**
+  - Total tokens: **88,421** (`83,050` input · `5,371` output · `0` thinking)
+  - Total cost: **\$0.028819** (v1 baseline: **\$0.025787** across `75,247` tokens)
+  - Average cost per query: **\$0.000961** (~1,040 queries per \$1; +\$0.000101/query vs v1)
+  - Average latency per query: **2,122 ms**
 - **Step 7 speedup measurements (before vs. after):**
   - Exact simple greeting (`"hi"`): `908 ms` → **`0 ms`** (\$0, router skipped)
   - Firestore overhead per chat turn: `797 ms` → **`380 ms`** (−52% via parallel reads/writes)
@@ -178,7 +181,7 @@ All figures below are directly measured against `gemini-3.1-flash-lite` (\$0.30 
 ## Limits of the App
 
 - **Static Knowledge Base:** Facts come from the converted 17-page PDF in `server/knowledge.ts`; updating company info requires regenerating or editing that file.
-- **Keyword Retrieval Limits:** BM25 is fast and deterministic but does not perform semantic embedding search — occasionally a broader section outranks a more specific detail (as seen in eval #19).
+- **Keyword Retrieval Limits:** BM25 is fast and deterministic but does not perform semantic embedding search, so unusual phrasing without shared stemmed terms can still rank less relevant chunks higher.
 - **Text-Based Resumes Only:** Scanned/image-only PDFs without embedded text cannot be read (no OCR) and return a clear error.
 - **External API Latency & Quotas:** End-to-end latency is dominated by remote Gemini (~2 s) and Alumnx MCP (~0.4–0.6 s) calls; monthly budget exhaustion stops requests cleanly without retrying.
 - **Single-Turn Eval:** `eval/run.ts` benchmarks 30 standalone questions; multi-turn pronoun resolution (using the last 8 messages) is handled in the app but not yet automated in `eval/questions.json`.
